@@ -1,0 +1,279 @@
+// zstderror.nv — every way a Zstandard frame can refuse to be decoded,
+// and where in the frame it happened.
+//
+// WHY A STRUCT WITH A KIND, AND NOT AN ENUM WITH PAYLOADS
+//
+// flate-nv's `FlateError` carries its offset in every variant, and that
+// works because DEFLATE has one position: the byte the decoder was
+// looking at.  A Zstandard frame has three, and a person debugging one
+// needs all three at once — which FRAME of a concatenated file, which
+// BLOCK inside it, and which byte.  Repeating that triple in thirty
+// variants would be thirty chances to forget one, so the position is
+// the struct and the reason is the kind.
+//
+// WHY EVERY KIND IS PREFIXED
+//
+// An enum variant is constructed by NAME across the whole assembly and
+// not by the type the expression needs, so `Truncated` or
+// `ChecksumMismatch` would be claimed by whichever package declared it
+// first and would break the first program that used two of them.  Every
+// kind below starts `Zst`, which is this package's share of the
+// registry's one flat namespace.
+//
+// WHAT IS NOT AN ERROR
+//
+// A skippable frame is not one.  RFC 8878 § 3.1.2 puts four bytes of
+// magic and a length in front of content a decoder is *required* to
+// pass over, and a decoder that refused one would refuse a file the
+// format says is valid.  `zstdframe.frame_kind` answers which of the
+// two a magic number begins, and the decoder skips rather than faults.
+//
+// An unknown dictionary ID is not one either, until a block actually
+// needs it: a frame header may name a dictionary the caller does not
+// have, and `ZstDictionaryMissing` is raised where the tables are
+// needed rather than where the ID was read, because a frame whose
+// blocks are all raw decodes perfectly without the dictionary it names.
+
+// Where in a file a fault was found.
+//
+// All three numbers, always, because a Zstandard file is a sequence of
+// frames and a frame is a sequence of blocks: "byte 41,984" alone does
+// not say which of the six frames in the archive is the damaged one.
+//
+// `frame` and `block` are 0-based indices within the stream this
+// decoder has been fed; `offset` is counted from the first byte of the
+// first `feed`, across every chunk, because a caller feeding 64 KiB at
+// a time does not know where a chunk started in the file either.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     let w = zstderror.here(0, 3, 41984)
+//     println("${w.block}")                                 // 3
+// ```
+pub struct ZstWhere
+    // Which frame, counted from the first the decoder was given.
+    frame: Int
+    // Which block inside that frame.  `-1` in a fault found in the
+    // frame header, before any block exists.
+    block: Int
+    // The byte offset from the first byte fed, or `-1` where there is
+    // no byte to blame — a caller's parameter, or a transport failure.
+    offset: Int
+
+// A position, for a caller building a fault of its own.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     println("${zstderror.here(1, -1, 64).frame}")         // 1
+// ```
+pub fn here(frame: Int, block: Int, offset: Int) -> ZstWhere
+    todo("zstd-nv.zstderror.here")
+
+// Why a frame could not be decoded.
+//
+// The order is the order a decoder meets them: the magic, the frame
+// header, the block header, the literals, the sequence tables, the
+// sequences, the trailer.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     let f = zstderror.fault(ZstBadMagic, zstderror.here(0, -1, 0))
+//     println("${zstderror.kind_name(f.kind)}")             // bad-magic
+// ```
+pub enum ZstFaultKind
+    // The first four bytes were neither `FD2FB528` nor a skippable
+    // frame's `184D2A5?`.  RFC 8878 § 3.1.1 fixes both, so this is the
+    // fault for "these bytes are not Zstandard at all" — which is what
+    // a caller sniffing an unknown archive is asking.
+    ZstBadMagic
+    // The Frame_Header_Descriptor's reserved bit (bit 3) was set.
+    // § 3.1.1.1.1 requires it clear and says a decoder that finds it
+    // set must refuse the frame rather than guess what a future
+    // version meant.
+    ZstReservedBitSet
+    // `Window_Descriptor` asked for a window larger than the limit the
+    // caller set with `zstddec.with_window_limit`.  Carries both
+    // numbers: a frame that legitimately wants 8 MiB and a caller that
+    // budgeted 1 MiB is not corruption, and the caller may decide to
+    // raise the limit and retry.
+    ZstWindowTooLarge(wanted: Int, allowed: Int)
+    // A `Frame_Content_Size` field whose declared size did not match
+    // the bytes the frame actually produced.  § 3.1.1.1.3 makes the
+    // field optional and, when present, binding.
+    ZstContentSizeMismatch(declared: Int, produced: Int)
+    // A block header whose `Block_Type` was 3.  § 3.1.1.2 reserves it.
+    ZstReservedBlockType
+    // A block whose `Block_Size` exceeded the smaller of the window
+    // size and 128 KiB, which § 3.1.1.2 makes the ceiling for every
+    // block type.
+    ZstBlockTooLarge(size: Int, allowed: Int)
+    // A literals section header whose size fields described more
+    // literals than the block can hold, or a `Compressed_Literals`
+    // section whose four streams do not fit its declared size.
+    ZstBadLiteralsHeader
+    // A Huffman table whose weights do not describe a complete tree.
+    // `symbol` is the first weight that could not be placed, which is
+    // what separates an over-subscribed table from a truncated one
+    // when reading the bytes by hand.
+    ZstBadHuffmanTable(symbol: Int)
+    // A literals section that says `Treeless_Literals_Block` when no
+    // previous block in this frame supplied a Huffman table.
+    // § 3.1.1.3.1.1: the mode is a back-reference, and this is it
+    // pointing at nothing.
+    ZstNoPreviousHuffmanTable
+    // An FSE table description whose accuracy log exceeded the maximum
+    // its stream allows — 9 for literal lengths, 9 for match lengths,
+    // 8 for offsets (§ 4.1.1).  Carries both numbers because a log one
+    // over the limit is usually a misread field and one far over is
+    // corruption.
+    ZstAccuracyLogTooLarge(log: Int, allowed: Int)
+    // An FSE table whose normalised counts do not sum to the power of
+    // two its accuracy log declares.  `sum` is what they did add up
+    // to, which is the number that tells a reader whether a count was
+    // dropped or doubled.
+    ZstBadNormalizedCounts(sum: Int, expected: Int)
+    // A sequence section that says `Repeat_Mode` for a stream no
+    // previous block in this frame supplied a table for (§ 4.1.1).
+    ZstNoPreviousFseTable
+    // A sequence whose offset points further back than the window
+    // holds.  `offset` is what the sequence asked for and `available`
+    // how many bytes the window can reach — the pair is the whole
+    // diagnosis, because a 300-byte offset into a 200-byte output is a
+    // truncated prefix and the same offset into a 4 MiB output is
+    // corruption.
+    ZstOffsetTooLarge(offset: Int, available: Int)
+    // A sequence whose offset code was 0 and whose repeat-offset
+    // history therefore resolved to an offset of zero, which
+    // § 3.1.1.5 forbids.
+    ZstZeroOffset
+    // The sequences in a block did not consume exactly the literals
+    // the literals section produced.  Carries both counts: a block
+    // that leaves literals unconsumed and one that asks for more than
+    // it has are different failures with the same symptom.
+    ZstLiteralsNotConsumed(used: Int, available: Int)
+    // The `Content_Checksum` in the trailer did not match the XXH64 of
+    // the decoded content.  Both values, so that a person comparing
+    // against `zstd -l` has the numbers to compare.
+    ZstChecksumMismatch(found: Int, computed: Int)
+    // A frame that named a dictionary ID the caller did not supply,
+    // raised where the dictionary's tables are first needed rather
+    // than where the ID was read.
+    ZstDictionaryMissing(id: Int)
+    // A dictionary whose own magic (`EC30A437`, § 5) was wrong, or
+    // whose entropy tables did not parse.
+    ZstBadDictionary
+    // The frame ended in the middle of something: a header, a block, a
+    // bitstream, the checksum.  This is what `zstddec.finish` returns
+    // for input that simply stopped, and it is distinct from every
+    // corruption fault because more bytes would fix it.
+    ZstTruncatedFrame
+    // Bytes after the end of the last frame, with `zstddec.with_strict`
+    // in force.  Off by default: concatenated frames are what
+    // § 3.1 defines a Zstandard *file* to be.
+    ZstTrailingBytes
+    // The caller's own stream failed underneath `zstddec.read_all`.
+    // The layer seam, and it is not called `SourceFailed` for the
+    // reason the module header gives: the name is already spoken for
+    // on this registry and a second one would break the first program
+    // that used both packages.
+    ZstSourceFailed(cause: IoError)
+    // A parameter the caller chose was outside its range — a
+    // compression level outside `1 ..= 22`, a window limit below the
+    // format's 1 KiB minimum.  The one kind with no position at all.
+    ZstBadParameter(value: Int)
+    // Something RFC 8878 defines that this package does not implement.
+    // Carries the section number, so the refusal names the page rather
+    // than sending a reader to search for it.  The encoder's scope in
+    // the README is the list of what is behind this today.
+    ZstUnsupported(section: Str)
+
+// A fault: what was wrong, and where.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     let f = zstderror.fault(ZstZeroOffset, zstderror.here(0, 2, 900))
+//     println("${f.at.offset}")                             // 900
+// ```
+pub struct ZstFault
+    // Why.
+    kind: ZstFaultKind
+    // Where.
+    at: ZstWhere
+
+// A fault from a kind and a position.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     let f = zstderror.fault(ZstBadMagic, zstderror.here(0, -1, 0))
+//     println("${zstderror.kind_name(f.kind)}")             // bad-magic
+// ```
+pub fn fault(kind: ZstFaultKind, at: ZstWhere) -> ZstFault
+    todo("zstd-nv.zstderror.fault")
+
+// The kind's stable name, for a message or a log line.
+//
+// Hyphenated lowercase — `bad-magic`, `checksum-mismatch`,
+// `window-too-large` — so that a caller can put it in a structured log
+// field and grep for it later without parsing a sentence.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     println("${zstderror.kind_name(ZstTruncatedFrame)}")  // truncated-frame
+// ```
+pub fn kind_name(k: ZstFaultKind) -> Str
+    todo("zstd-nv.zstderror.kind_name")
+
+// The standard `Error` implementation, so a Zstandard fault can be
+// reported by anything that reports errors.
+impl Error for ZstFault
+    // Answer the one-line report: the reason, the frame, the block and
+    // the byte offset, in that order.  The position is in the text
+    // rather than left for the caller to add, because a compressed
+    // frame has no other landmark a person can navigate to.
+    fn message(self) -> Str
+        todo("zstd-nv.zstderror.ZstFault.message")
+
+// Whether more bytes could turn this fault into a success.
+//
+// Exactly two kinds say yes — `ZstTruncatedFrame`, where the frame
+// simply has not arrived, and `ZstSourceFailed`, where the transport
+// may recover.  Everything else says no: a corrupt block, a reserved
+// type, a checksum that did not match.  That is the whole question a
+// caller deciding whether to RETRY is asking, and a caller who wants
+// the finer distinction matches the kind.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     println("${zstderror.is_incomplete(ZstTruncatedFrame)}")   // true
+// ```
+pub fn is_incomplete(k: ZstFaultKind) -> Bool
+    todo("zstd-nv.zstderror.is_incomplete")
+
+// Whether this fault means the bytes are damaged, as opposed to
+// missing, unsupported or asked for wrongly.
+//
+// The complement a caller recovering an archive wants: `true` says the
+// prefix already produced is worth keeping and the rest is not.
+//
+// ```novo
+// use zstderror
+//
+// fn main() [io]
+//     println("${zstderror.is_corrupt(ZstZeroOffset)}")     // true
+// ```
+pub fn is_corrupt(k: ZstFaultKind) -> Bool
+    todo("zstd-nv.zstderror.is_corrupt")

@@ -1,0 +1,164 @@
+// zstddict.nv — a dictionary as a value the caller supplies.
+//
+// WHAT A DICTIONARY IS.  Small payloads compress badly because there is
+// no history to match against: the first JSON document in a stream pays
+// full price for every field name it contains.  A dictionary is that
+// history, supplied from outside — content the encoder and the decoder
+// both pretend came immediately before the frame, plus a set of entropy
+// tables trained on the same corpus.  For a few hundred bytes of JSON
+// it is the difference between a 10% saving and a 60% one, which is why
+// every key-value store that compresses its values ships one.
+//
+// TWO KINDS, AND THE FIRST FOUR BYTES SAY WHICH.  RFC 8878 § 5 defines
+// a *formatted* dictionary — magic `EC30A437`, an identifier, entropy
+// tables, repeat offsets, then content — and says that any other buffer
+// is a *raw content* dictionary: content only, identifier zero, no
+// tables.  `parse` answers either, and `is_formatted` is how a caller
+// tells them apart after the fact.  A caller that has trained a
+// dictionary with `zstd --train` has the first kind; a caller that has
+// simply picked a representative document has the second, and it works.
+//
+// THE DECODER DOES NOT LOAD IT — THE CALLER HANDS IT OVER.  A frame
+// header carries a `Dictionary_ID` and nothing else, so a decoder given
+// a frame that names dictionary 0x1E4A7C93 has no way to find it; the
+// caller does, because the caller knows where its dictionaries live.
+// `zstddec.with_dictionary` is where it goes in, and
+// `ZstDictionaryMissing` — carrying the identifier the frame asked for
+// — is what a caller gets when it has not supplied the right one.
+//
+// THE CONTENT BECOMES THE WINDOW'S PREFIX.  There is no separate
+// mechanism: § 5 defines the content to be the bytes before the frame,
+// so `zstdseq.window_of` primes a window with it and every match that
+// reaches back into it works the way any other match does.  A
+// dictionary larger than the frame's window keeps its last
+// `window_size` bytes, which is what the reference implementation does.
+
+use zstdseq
+
+// A dictionary, parsed.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstddict.raw_content(bytes.zeros(64)).id}")    // 0
+// ```
+pub struct ZstDict
+    // The identifier a frame header names, or 0 for a raw content
+    // dictionary and for a formatted one that declares no identifier.
+    id: Int
+    // The bytes that become the window's prefix.
+    content: Bytes
+    // The Huffman table for literals, or `None` for a raw content
+    // dictionary.
+    literals: ?ZstHufTable
+    // The three FSE tables, or `None` for a raw content dictionary.
+    sequences: ?ZstSeqTables
+    // The repeat offsets a frame using this dictionary starts from.
+    // A formatted dictionary stores its own three; a raw content one
+    // gets `zstdseq.start_history`.
+    history: ZstOffsetHistory
+    // Whether the buffer carried § 5's magic, and therefore tables.
+    formatted: Bool
+
+// The magic a formatted dictionary begins with, `0xEC30A437`.
+//
+// ```novo
+// use zstddict
+//
+// fn main() [io]
+//     println("${zstddict.magic()}")                        // 3962610743
+// ```
+pub fn magic() -> Int
+    todo("zstd-nv.zstddict.magic")
+
+// A dictionary that is only content.
+//
+// § 5's raw content form, which is any buffer that is not a formatted
+// dictionary — including, deliberately, a buffer that a caller simply
+// chose.  Identifier 0, no tables, the standard starting offsets.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstddict.raw_content(bytes.zeros(8)).formatted}")   // false
+// ```
+pub fn raw_content(content: Bytes) -> ZstDict
+    todo("zstd-nv.zstddict.raw_content")
+
+// Parse a dictionary buffer, of either kind.
+//
+// Never answers "this is not a dictionary", because § 5 says a buffer
+// without the magic IS one — a raw content dictionary.  What it can
+// refuse is a buffer that HAS the magic and then does not parse:
+// `ZstBadDictionary` for entropy tables that do not build, which is
+// the case a caller loading a truncated file needs to hear about
+// rather than to silently treat as content.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     match zstddict.parse(bytes.zeros(16))
+//         Ok(d)  => println("${d.formatted}")               // false
+//         Err(_) => println("truncated tables")
+// ```
+pub fn parse(src: Bytes) -> Result<ZstDict, ZstFault>
+    todo("zstd-nv.zstddict.parse")
+
+// The identifier a dictionary buffer declares, without parsing it.
+//
+// The four bytes after the magic, little-endian, or 0 for a buffer
+// that has no magic.  What a caller matching a frame's
+// `Dictionary_ID` against a directory of dictionary files reads, and
+// it costs eight bytes rather than a parse.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstddict.id_of(bytes.zeros(8))}")          // 0
+// ```
+pub fn id_of(src: Bytes) -> Int
+    todo("zstd-nv.zstddict.id_of")
+
+// Whether a dictionary carries entropy tables.
+//
+// A raw content dictionary still helps — its content is history a
+// match can reach into — but a frame compressed against a formatted
+// one and decoded against a raw one is refused rather than decoded
+// wrongly, because the tables it names will not be there.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstddict.is_formatted(zstddict.raw_content(bytes.zeros(8)))}")
+//     // false
+// ```
+pub fn is_formatted(d: ZstDict) -> Bool
+    todo("zstd-nv.zstddict.is_formatted")
+
+// How many bytes of history this dictionary contributes.
+//
+// The length of its content, which is what a caller sizing a window
+// wants: a window smaller than the dictionary keeps only its tail, and
+// a caller that wanted the whole of it has to say so with a bigger
+// window.
+//
+// ```novo
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstddict.content_length(zstddict.raw_content(bytes.zeros(64)))}")
+//     // 64
+// ```
+pub fn content_length(d: ZstDict) -> Int
+    todo("zstd-nv.zstddict.content_length")

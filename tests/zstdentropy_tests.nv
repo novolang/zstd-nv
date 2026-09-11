@@ -1,0 +1,464 @@
+// zstdentropy_tests.nv — the API suite for the inside of a compressed
+// block: the literals section and its Huffman weights, the FSE tables
+// and their normalised counts, the sequence code tables, the
+// repeated-offset rule, and XXH64.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: zstd-nv.<module>.<fn>`.
+//
+// WHERE THE NUMBERS COME FROM.  Three kinds of oracle, and each case
+// says which:
+//
+//   THE RFC'S OWN TABLES.  § 3.1.1.3.2.1.1's Literals_Length_Code and
+//   Match_Length_Code tables are printed in the specification, value by
+//   value, and every baseline and bit count asserted here is read off
+//   them.  So are the predefined distributions' accuracy logs
+//   (§ 3.1.1.3.2.2) and the per-stream maxima (§ 4.1.1).
+//
+//   THE RFC'S RULES, ARITHMETIC.  A Huffman description's weights sum
+//   as powers of two to a power of two (§ 4.2.1) and an FSE table's
+//   normalised counts sum to its table size (§ 4.1.1).  Both are
+//   checkable by hand on a five-symbol example, and both are asserted
+//   in each direction — the sum that works and the sum that does not.
+//
+//   THE ALGORITHM'S PUBLISHED VECTOR.  XXH64 of the empty input at seed
+//   zero is `0xEF46DB3751D8E999`, which is the first line of the
+//   algorithm's own test vectors and is what `xxhsum` prints for an
+//   empty file.
+//
+// The reference implementation's decode corpus is the oracle the row on
+// the grid names, and it arrives as a generated run beside this file
+// when the bodies land: every frame in it decoded, and each one's
+// literals, sequences and checksum compared against the reference.
+
+use std.test
+use std.bytes
+use std.list
+use bitstream
+use zstdfse
+use zstdlit
+use zstdseq
+use zstdxxh
+
+@test
+fn test_the_literal_length_codes_are_the_rfc_s_table() [io]
+    test.case("codes 0 to 15 are their own value and read no bits")
+    test.assert(zstdseq.literal_length_baseline(0) == 0)
+    test.assert(zstdseq.literal_length_baseline(15) == 15)
+    test.assert(zstdseq.literal_length_extra_bits(0) == 0)
+    test.assert(zstdseq.literal_length_extra_bits(15) == 0)
+
+    test.case("16 to 23 step by two, then four, then eight")
+    test.assert(zstdseq.literal_length_baseline(16) == 16)
+    test.assert(zstdseq.literal_length_baseline(19) == 22)
+    test.assert(zstdseq.literal_length_baseline(20) == 24)
+    test.assert(zstdseq.literal_length_baseline(23) == 40)
+    test.assert(zstdseq.literal_length_extra_bits(16) == 1)
+    test.assert(zstdseq.literal_length_extra_bits(20) == 2)
+    test.assert(zstdseq.literal_length_extra_bits(23) == 3)
+
+    test.case("24 is the last irregular one, and 25 up are powers of two")
+    test.assert(zstdseq.literal_length_baseline(24) == 48)
+    test.assert(zstdseq.literal_length_extra_bits(24) == 4)
+    test.assert(zstdseq.literal_length_baseline(25) == 64)
+    test.assert(zstdseq.literal_length_extra_bits(25) == 6)
+    test.assert(zstdseq.literal_length_baseline(35) == 65536)
+    test.assert(zstdseq.literal_length_extra_bits(35) == 16)
+
+    test.case("and 36 is not a code")
+    test.assert(zstdseq.literal_length_baseline(36) == -1)
+    test.assert(zstdseq.literal_length_extra_bits(36) == -1)
+
+@test
+fn test_the_match_length_codes_start_at_three() [io]
+    test.case("codes 0 to 31 are code + 3, which is the three-byte minimum")
+    test.assert(zstdseq.min_match() == 3)
+    test.assert(zstdseq.match_length_baseline(0) == 3)
+    test.assert(zstdseq.match_length_baseline(31) == 34)
+    test.assert(zstdseq.match_length_extra_bits(31) == 0)
+
+    test.case("32 up carry extra bits (§ 3.1.1.3.2.1.1)")
+    test.assert(zstdseq.match_length_baseline(32) == 35)
+    test.assert(zstdseq.match_length_extra_bits(32) == 1)
+    test.assert(zstdseq.match_length_baseline(43) == 131)
+    test.assert(zstdseq.match_length_extra_bits(43) == 7)
+    test.assert(zstdseq.match_length_baseline(52) == 65539)
+    test.assert(zstdseq.match_length_extra_bits(52) == 16)
+
+    test.case("and 53 is not a code")
+    test.assert(zstdseq.match_length_baseline(53) == -1)
+
+    test.case("an offset code's extra bits are the code itself")
+    test.assert(zstdseq.offset_extra_bits(0) == 0)
+    test.assert(zstdseq.offset_extra_bits(5) == 5)
+    test.assert(zstdseq.offset_extra_bits(30) == 30)
+
+@test
+fn test_the_repeat_offset_rule_changes_when_there_are_no_literals() [io]
+    test.case("a frame starts at 1, 4, 8 — not at zero")
+    let h0 = zstdseq.start_history()
+    test.assert(h0.first == 1)
+    test.assert(h0.second == 4)
+    test.assert(h0.third == 8)
+
+    test.case("a value above 3 is a real distance, value minus three")
+    match zstdseq.resolve_offset(h0, 7, 2)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.offset == 4)
+            test.assert(r.history.first == 4)
+            test.assert(r.history.second == 1)
+            test.assert(r.history.third == 4)
+
+    test.case("with literals, values 1-3 name the three most recent")
+    match zstdseq.resolve_offset(h0, 1, 5)
+        Err(_) => test.assert(false)
+        Ok(r)  => test.assert(r.offset == 1)
+    match zstdseq.resolve_offset(h0, 2, 5)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.offset == 4)
+            test.assert(r.history.first == 4)
+            test.assert(r.history.second == 1)
+    match zstdseq.resolve_offset(h0, 3, 5)
+        Err(_) => test.assert(false)
+        Ok(r)  => test.assert(r.offset == 8)
+
+    test.case("with NO literals every one of them shifts along")
+    // § 3.1.1.3.2.1.2: value 1 means the SECOND most recent, 2 the
+    // third, and 3 means the most recent minus one.  This is the rule
+    // a decoder that gets it wrong diverges from the reference on.
+    match zstdseq.resolve_offset(h0, 1, 0)
+        Err(_) => test.assert(false)
+        Ok(r)  => test.assert(r.offset == 4)
+    match zstdseq.resolve_offset(h0, 2, 0)
+        Err(_) => test.assert(false)
+        Ok(r)  => test.assert(r.offset == 8)
+
+    test.case("and \"the most recent minus one\" can resolve to zero, which is refused")
+    // The most recent distance here is 1, so value 3 with no literals
+    // asks for offset 0, which § 3.1.1.3.2.1.2 forbids.
+    match zstdseq.resolve_offset(h0, 3, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstZeroOffset)
+
+@test
+fn test_a_window_is_the_caller_s_and_bounds_every_match() [io]
+    test.case("a fresh window has produced nothing and reaches nowhere")
+    let w = zstdseq.window(65536)
+    test.assert(w.size == 65536)
+    test.assert(w.produced == 0)
+    test.assert(zstdseq.reach(w) == 0)
+    test.assert(bytes.len(zstdseq.tail(w, 8)) == 0)
+
+    test.case("a window primed with a prefix has already produced it")
+    let p = zstdseq.window_of(bytes.zeros(8), 65536)
+    test.assert(p.produced == 8)
+    test.assert(zstdseq.reach(p) == 8)
+
+    test.case("a prefix longer than the window keeps its tail")
+    let q = zstdseq.window_of(bytes.zeros(2048), 1024)
+    test.assert(q.size == 1024)
+    test.assert(zstdseq.reach(q) == 1024)
+
+    test.case("a match that reaches past the window is refused with both numbers")
+    match zstdseq.execute(w, zstdseq.sequence(0, 3, 1), bytes.zeros(0), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstOffsetTooLarge(1, 0))
+
+    test.case("trailing literals close a block, and a block may be only those")
+    match zstdseq.emit_literals(w, bytes.zeros(4), 0, 4)
+        Err(_) => test.assert(false)
+        Ok(e)  =>
+            test.assert(bytes.len(e.out) == 4)
+            test.assert(e.literals_at == 4)
+            test.assert(e.window.produced == 4)
+
+    test.case("and asking for more literals than there are is refused")
+    match zstdseq.emit_literals(w, bytes.zeros(4), 0, 5)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstLiteralsNotConsumed(5, 4))
+
+@test
+fn test_the_predefined_fse_tables_are_the_ones_the_rfc_prints() [io]
+    test.case("the three accuracy logs (§ 3.1.1.3.2.2)")
+    test.assert(zstdfse.predefined(ZstLiteralLengthStream).accuracy_log == 6)
+    test.assert(zstdfse.predefined(ZstMatchLengthStream).accuracy_log == 6)
+    test.assert(zstdfse.predefined(ZstOffsetStream).accuracy_log == 5)
+
+    test.case("so the offset table has 32 states and the other two 64")
+    test.assert(zstdfse.state_count(zstdfse.predefined(ZstOffsetStream)) == 32)
+    test.assert(zstdfse.state_count(zstdfse.predefined(ZstLiteralLengthStream)) == 64)
+
+    test.case("every state names a symbol and a transition")
+    match zstdfse.step(zstdfse.predefined(ZstOffsetStream), 0)
+        None    => test.assert(false)
+        Some(s) =>
+            test.assert(s.symbol >= 0)
+            test.assert(s.bits >= 0)
+            test.assert(s.baseline >= 0)
+
+    test.case("and a state past the end of the table is not one")
+    test.assert(zstdfse.step(zstdfse.predefined(ZstOffsetStream), 32) == None)
+
+    test.case("each stream names itself, for a message")
+    test.assert(zstdfse.stream_name(ZstLiteralLengthStream) == "literal-lengths")
+    test.assert(zstdfse.stream_name(ZstOffsetStream) == "offsets")
+    test.assert(zstdfse.stream_name(ZstMatchLengthStream) == "match-lengths")
+
+    test.case("the per-stream maxima (§ 4.1.1)")
+    test.assert(zstdfse.max_accuracy_log(ZstLiteralLengthStream) == 9)
+    test.assert(zstdfse.max_accuracy_log(ZstOffsetStream) == 8)
+    test.assert(zstdfse.max_accuracy_log(ZstMatchLengthStream) == 9)
+    test.assert(zstdfse.max_symbol(ZstLiteralLengthStream) == 35)
+    test.assert(zstdfse.max_symbol(ZstOffsetStream) == 31)
+    test.assert(zstdfse.max_symbol(ZstMatchLengthStream) == 52)
+
+@test
+fn test_an_fse_table_s_counts_must_sum_to_its_size() [io]
+    test.case("counts that sum to the table size build")
+    // Accuracy log 2 is a table of four states; 2 + 1 + 1 is four.
+    match zstdfse.build(ZstOffsetStream, 2, [2, 1, 1])
+        Err(_) => test.assert(false)
+        Ok(t)  =>
+            test.assert(t.accuracy_log == 2)
+            test.assert(list.len(t.symbols) == 4)
+            test.assert(list.len(t.bits) == 4)
+            test.assert(list.len(t.baselines) == 4)
+
+    test.case("a count of -1 means less than one and takes one state")
+    match zstdfse.build(ZstOffsetStream, 2, [2, 1, 0 - 1])
+        Err(_) => test.assert(false)
+        Ok(t)  => test.assert(zstdfse.state_count(t) == 4)
+
+    test.case("counts that do not sum are refused with both numbers")
+    match zstdfse.build(ZstOffsetStream, 2, [2, 1])
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadNormalizedCounts(3, 4))
+
+    test.case("an accuracy log over the stream's maximum is refused by name")
+    match zstdfse.build(ZstOffsetStream, 9, [1])
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstAccuracyLogTooLarge(9, 8))
+
+    test.case("an RLE table has one state and reads no bits")
+    let r = zstdfse.rle_table(ZstMatchLengthStream, 4)
+    test.assert(r.accuracy_log == 0)
+    test.assert(zstdfse.state_count(r) == 1)
+
+@test
+fn test_the_three_modes_come_out_of_one_byte_in_one_order() [io]
+    test.case("a zero byte is three predefined tables")
+    match zstdfse.modes_of(0)
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            test.assert(m.literal_lengths == ZstPredefinedMode)
+            test.assert(m.offsets == ZstPredefinedMode)
+            test.assert(m.match_lengths == ZstPredefinedMode)
+
+    test.case("literal lengths are bits 7-6, offsets 5-4, match lengths 3-2")
+    match zstdfse.modes_of(228)
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            // 228 = 0b11100100: repeat, FSE-compressed, RLE.
+            test.assert(m.literal_lengths == ZstRepeatMode)
+            test.assert(m.offsets == ZstFseCompressedMode)
+            test.assert(m.match_lengths == ZstRleMode)
+
+    test.case("and each mode names itself")
+    test.assert(zstdfse.mode_name(ZstPredefinedMode) == "predefined")
+    test.assert(zstdfse.mode_name(ZstRleMode) == "rle")
+    test.assert(zstdfse.mode_name(ZstFseCompressedMode) == "fse-compressed")
+    test.assert(zstdfse.mode_name(ZstRepeatMode) == "repeat")
+
+    test.case("bits 1-0 are reserved and must be zero")
+    match zstdfse.modes_of(1)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstReservedBitSet)
+
+    test.case("the descriptions appear in the block in the order of the bits")
+    let order = zstdfse.table_order()
+    test.assert(list.len(order) == 3)
+    test.assert(order[0] == ZstLiteralLengthStream)
+    test.assert(order[1] == ZstOffsetStream)
+    test.assert(order[2] == ZstMatchLengthStream)
+
+    test.case("a repeat with nothing to repeat is refused by name")
+    match zstdfse.table_for(ZstRepeatMode, ZstOffsetStream, zstdfse.start_tables())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstNoPreviousFseTable)
+
+    test.case("and a frame's tables are not established until a block sets one")
+    test.assert(zstdfse.start_tables().established == false)
+    let t = zstdfse.predefined(ZstOffsetStream)
+    test.assert(zstdfse.with_table(zstdfse.start_tables(), t).established)
+
+@test
+fn test_a_table_description_is_the_one_forward_bit_stream() [io]
+    test.case("§ 4.1.1's description is read low bits first, like DEFLATE's")
+    // The one place bitstream-nv appears in this package's surface, and
+    // the reason the dependency is a real one.
+    let r = bitstream.reader(bytes.zeros(4), BitsLsbFirst)
+    match zstdfse.read_table_description(r, ZstOffsetStream)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadNormalizedCounts(0, 32))
+
+    test.case("an empty source cannot carry even the accuracy log")
+    let empty = bitstream.reader(bytes.zeros(0), BitsLsbFirst)
+    match zstdfse.read_table_description(empty, ZstLiteralLengthStream)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+@test
+fn test_a_block_s_sequences_come_back_with_their_offsets_resolved() [io]
+    test.case("a block with no sequences leaves the history alone")
+    match zstdseq.decode_sequences(zstdfse.start_tables(), zstdseq.start_history(),
+                                   bytes.zeros(0), 0, 0, 0)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(list.len(d.items) == 0)
+            test.assert(d.history.first == 1)
+            test.assert(d.history.second == 4)
+            test.assert(d.history.third == 8)
+
+    test.case("a section that claims sequences it has no bits for is truncated")
+    match zstdseq.decode_sequences(zstdfse.start_tables(), zstdseq.start_history(),
+                                   bytes.zeros(0), 0, 0, 4)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+@test
+fn test_a_sequence_count_is_one_two_or_three_bytes() [io]
+    test.case("a first byte of zero means the block has no sequences")
+    match zstdfse.sequence_count(bytes.zeros(1), 0)
+        Err(_) => test.assert(false)
+        Ok(c)  =>
+            test.assert(c.count == 0)
+            test.assert(c.field_bytes == 1)
+
+    test.case("below 128 the count is the byte")
+    match zstdfse.sequence_count(bytes.from_hex("7f") ?? bytes.zeros(0), 0)
+        Err(_) => test.assert(false)
+        Ok(c)  =>
+            test.assert(c.count == 127)
+            test.assert(c.field_bytes == 1)
+
+    test.case("a field that runs off the end of the block is truncated")
+    match zstdfse.sequence_count(bytes.from_hex("80") ?? bytes.zeros(0), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+@test
+fn test_huffman_weights_are_not_code_lengths() [io]
+    test.case("the weights' powers of two sum to a power of two (§ 4.2.1)")
+    // 2^1 + 2^1 + 2^1 + 2^0 + 2^0 = 8, so the maximum length is 3 and
+    // the three weight-2 symbols get two-bit codes.
+    let w = zstdlit.weights_of([2, 2, 2, 1, 1])
+    test.assert(list.len(w.weights) == 5)
+    test.assert(w.max_length == 3)
+
+    test.case("two equal symbols are one bit each")
+    let two = zstdlit.weights_of([1, 1])
+    test.assert(two.max_length == 1)
+    match zstdlit.build_tree(two)
+        Err(_) => test.assert(false)
+        Ok(t)  =>
+            test.assert(t.table_log == 1)
+            test.assert(list.len(t.symbols) == 2)
+            test.assert(list.len(t.lengths) == 2)
+
+    test.case("a description that does not make a whole tree is refused")
+    match zstdlit.build_tree(zstdlit.weights_of([1]))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadHuffmanTable(0))
+
+    test.case("and the alphabet's code length is capped at 11 bits")
+    test.assert(zstdlit.max_code_length() == 11)
+
+@test
+fn test_a_literals_section_says_how_many_bytes_it_makes() [io]
+    test.case("a raw section's header is one byte when the size fits five bits")
+    test.assert(zstdlit.header_length(0) == 1)
+
+    test.case("and grows with the size format")
+    // 0b0100 = size format 01 over a raw block: a twelve-bit size.
+    test.assert(zstdlit.header_length(4) == 2)
+    // 0b1100 = size format 11 over a raw block: a twenty-bit size.
+    test.assert(zstdlit.header_length(12) == 3)
+
+    test.case("a zero byte parses to an empty raw section with one stream")
+    match zstdlit.parse_header(bytes.zeros(1), 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            test.assert(h.kind == ZstRawLiterals)
+            test.assert(h.regenerated_size == 0)
+            test.assert(h.stream_count == 1)
+            test.assert(h.header_bytes == 1)
+
+    test.case("the empty header is the identity, not a section any block has")
+    let zero = zstdlit.empty_header()
+    test.assert(zero.regenerated_size == 0)
+    test.assert(zero.compressed_size == 0)
+    test.assert(zero.stream_count == 1)
+    test.assert(zero.kind == ZstRawLiterals)
+
+    test.case("a tree description below 128 is an FSE-compressed weight stream")
+    // Header byte 0 says the stream is zero bytes long, which describes
+    // no tree at all.
+    match zstdlit.read_tree(bytes.zeros(1), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadHuffmanTable(0))
+
+    test.case("and at 128 or above the weights are four bits each")
+    // 129 - 127 = two weights, so one more byte carries both.
+    match zstdlit.read_tree(bytes.from_hex("8111") ?? bytes.zeros(0), 0)
+        Err(_) => test.assert(false)
+        Ok(t)  =>
+            test.assert(t.description_bytes == 2)
+            test.assert(t.weights.max_length == 1)
+
+    test.case("a treeless section with nothing to reach back to is refused")
+    let h = ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 0,
+                                compressed_size: 0, stream_count: 1,
+                                header_bytes: 1 }
+    match zstdlit.decode(h, bytes.zeros(0), 0, None)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstNoPreviousHuffmanTable)
+
+    test.case("a block may not claim more literals than 128 KiB")
+    test.assert(zstdlit.max_literals() == 131072)
+
+    test.case("and four streams cost six bytes of jump table")
+    test.assert(zstdlit.jump_table_bytes() == 6)
+
+@test
+fn test_xxh64_matches_the_algorithm_s_own_vector() [io]
+    test.case("the empty input at seed zero is 0xEF46DB3751D8E999")
+    // The first line of XXH64's published test vectors, and what
+    // `xxhsum` prints for an empty file.
+    test.assert(zstdxxh.as_unsigned_text(zstdxxh.hash(bytes.zeros(0)))
+                == "17241709254077376921")
+
+    test.case("a fresh state has taken nothing and remembers its seed")
+    let h = zstdxxh.start(0)
+    test.assert(h.total == 0)
+    test.assert(h.seed == 0)
+
+    test.case("feeding is the same hash as the one-shot form")
+    let one = zstdxxh.hash(bytes.from_str("abc"))
+    let fed = zstdxxh.finish(zstdxxh.feed(zstdxxh.start(0), bytes.from_str("abc")))
+    test.assert(one == fed)
+
+    test.case("and it is the same across a chunk boundary")
+    var s = zstdxxh.start(0)
+    s = zstdxxh.feed(s, bytes.from_str("a"))
+    s = zstdxxh.feed(s, bytes.from_str("bc"))
+    test.assert(zstdxxh.finish(s) == one)
+    test.assert(s.total == 3)
+
+    test.case("the trailer stores the low four bytes, not the whole value")
+    test.assert(zstdxxh.truncate32(4294967296) == 0)
+    test.assert(zstdxxh.truncate32(4294967297) == 1)
+
+    test.case("and a stripe is 32 bytes")
+    test.assert(zstdxxh.stripe_bytes() == 32)

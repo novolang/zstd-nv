@@ -1,0 +1,173 @@
+// zstdxxh.nv — XXH64, because a Zstandard frame's `Content_Checksum` is
+// one and nothing on this registry publishes the algorithm yet.
+//
+// WHY IT IS A MODULE HERE AND NOT A DEPENDENCY
+//
+// Searched the registry before writing it: there is no xxhash package.
+// crc-nv publishes CRC-32 and its relatives, which are a different
+// family with a different purpose — a CRC detects burst errors on a
+// wire, and XXH64 is a non-cryptographic *hash* chosen for throughput.
+// So the algorithm lives here, spelled `ZstXxh64` and `zstdxxh`, and
+// the package's report asks for an `xxhash-nv` row on the grid: lz4-nv
+// needs XXH32 for exactly the same reason, and two copies of one
+// algorithm family on one registry is a duplication with a fix.
+//
+// XXH64 IS NOT A CHECKSUM IN THE CRC SENSE, and a reader should know
+// which promise they are getting.  It detects accidental corruption
+// very well and is not a cryptographic hash: an adversary who can
+// choose the bytes can produce a collision.  A Zstandard frame's
+// checksum is an integrity check against a failing disk or a truncated
+// download, and RFC 8878 § 3.1.1.4 says exactly that much.
+//
+// THE FRAME STORES ONLY THE LOW 32 BITS.  The trailer is four bytes,
+// not eight, and they are the low half of the 64-bit value in
+// little-endian order — which is why `truncate32` exists and why a
+// reader comparing this package's output against `zstd -l` has to do
+// the same truncation before the numbers agree.
+//
+// EVERY OPERATION HERE WRAPS.  XXH64 is defined over 64-bit unsigned
+// arithmetic and this language's `Int` is 64-bit and signed, so the
+// implementation is `std.int`'s wrapping multiply and add throughout
+// and the values this module answers are the reference algorithm's
+// bit patterns reinterpreted as signed.  `as_unsigned_text` is how a
+// caller prints one that matches `xxhsum`.
+
+// A running XXH64 between chunks.
+//
+// Carried by value like every other state in this package: `feed`
+// answers the next one.  The four accumulators are the algorithm's,
+// the buffer holds up to 31 bytes that did not fill a stripe, and
+// `total` is the length the finalisation mixes in.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println("${zstdxxh.start(0).total}")                  // 0
+// ```
+pub struct ZstXxh64
+    // The four 64-bit lanes, seeded from `seed` at the start.
+    v1: Int
+    v2: Int
+    v3: Int
+    v4: Int
+    // Bytes seen but not yet folded into a lane: `0 ..= 31`.
+    tail: Bytes
+    // Every byte fed so far, which the finalisation mixes in and which
+    // is why two different-length inputs of the same bytes differ.
+    total: Int
+    // The seed this state started from.
+    seed: Int
+
+// A running hash from a seed.
+//
+// Zstandard uses seed 0 for its frame checksum, which is why the
+// one-shot `hash` below takes no seed at all.  The parameter is here
+// because a dictionary's own identifier is an XXH64 with a different
+// seed, and because a caller using this module for anything else
+// should not have to reimplement it.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println("${zstdxxh.start(0).seed}")                   // 0
+// ```
+pub fn start(seed: Int) -> ZstXxh64
+    todo("zstd-nv.zstdxxh.start")
+
+// Fold a chunk in; get back the state to fold the next one into.
+//
+// A chunk may be any length, including zero, and a stripe may span as
+// many chunks as the caller likes — the state carries the partial one.
+// That is the whole reason this is a state machine rather than a
+// function over a buffer: a streaming decoder hashes what each block
+// produced, and the blocks do not land on 32-byte boundaries.
+//
+// ```novo
+// use zstdxxh
+// use std.bytes
+//
+// fn main() [io]
+//     let h = zstdxxh.feed(zstdxxh.start(0), bytes.from_str("abc"))
+//     println("${h.total}")                                 // 3
+// ```
+pub fn feed(h: ZstXxh64, chunk: Bytes) -> ZstXxh64
+    todo("zstd-nv.zstdxxh.feed")
+
+// Close the hash and answer the 64-bit value.
+//
+// Non-destructive: the state is a value, so a caller may finish a
+// running hash to compare against a checkpoint and go on feeding the
+// state it still holds.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println("${zstdxxh.finish(zstdxxh.start(0)) != 0}")   // true
+// ```
+pub fn finish(h: ZstXxh64) -> Int
+    todo("zstd-nv.zstdxxh.finish")
+
+// The whole hash of a whole buffer, seed 0.
+//
+// `start` + one `feed` + `finish`, for the caller who has the bytes.
+// Seed 0 because that is the only seed a Zstandard frame uses, and a
+// caller who wants another one says so with the three-step form.
+//
+// ```novo
+// use zstdxxh
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstdxxh.hash(bytes.from_str("")) != 0}")   // true
+// ```
+pub fn hash(data: Bytes) -> Int
+    todo("zstd-nv.zstdxxh.hash")
+
+// The low 32 bits of a 64-bit hash, as the frame trailer stores them.
+//
+// **The step everybody forgets.**  `Content_Checksum` is four bytes,
+// the algorithm answers eight, and comparing the two without this
+// function fails on every frame.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println("${zstdxxh.truncate32(4294967296)}")          // 0
+// ```
+pub fn truncate32(h: Int) -> Int
+    todo("zstd-nv.zstdxxh.truncate32")
+
+// A 64-bit hash printed as the unsigned decimal `xxhsum` prints.
+//
+// The bridge between this language's signed `Int` and the reference
+// tool's output: a hash with its top bit set is a negative `Int` here
+// and a sixteen-digit positive number there, and a person checking one
+// against the other needs the same spelling on both sides.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println(zstdxxh.as_unsigned_text(-1))                 // 18446744073709551615
+// ```
+pub fn as_unsigned_text(h: Int) -> Str
+    todo("zstd-nv.zstdxxh.as_unsigned_text")
+
+// The number of bytes in one XXH64 stripe: 32.
+//
+// Public because a caller sizing a feed buffer gets a measurable win
+// from feeding whole stripes, and because a test that wants to cross a
+// stripe boundary on purpose needs the number.
+//
+// ```novo
+// use zstdxxh
+//
+// fn main() [io]
+//     println("${zstdxxh.stripe_bytes()}")                  // 32
+// ```
+pub fn stripe_bytes() -> Int
+    todo("zstd-nv.zstdxxh.stripe_bytes")
