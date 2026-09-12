@@ -1,6 +1,6 @@
 [package]
 name        = "zstd-nv"
-version     = "0.0.1"
+version     = "0.0.2"
 description = "RFC 8878 Zstandard, decoder first, with nothing performed: a feed-and-drain frame decoder over a window the caller sizes, the literals section in all four of its Huffman modes, FSE tables built from their normalised counts, the three sequence streams executed against that window, skippable frames, dictionaries as a value the caller supplies, and the content checksum over XXH64.  The encoder is declared single-threaded and single-level, and the README says so rather than implying otherwise.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
