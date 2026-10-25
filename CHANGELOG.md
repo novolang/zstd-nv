@@ -6,7 +6,7 @@ consumer deciding whether to upgrade can read.
 
 ## 0.0.3 — 2026-10-25
 
-A file that names a sibling module's type, function or constant has the `use` line for that module (E2033, E2003).  No signature changed.
+A file that names a sibling module's type, function or constant has the `use` line for that module (E2033, E2003), and the two illustrations in the README are fenced as illustrations.  No signature changed.
 
 ## 0.0.2 — 2026-09-12
 

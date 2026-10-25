@@ -93,7 +93,7 @@ No function in this package opens a file, reads a clock or waits for anything.
 The one function that meets a stream charges its caller rather than declaring an
 effect of its own:
 
-```novo
+```novo ignore
 pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, ZstFault> [e]
 ```
 
@@ -106,7 +106,7 @@ A file charges `[io]`; an in-memory buffer charges nothing.
 
 **The bytes arrive in pieces: `zstddec.decoder`, `feed` and `finish`.**
 
-```novo
+```novo ignore
 var d = zstddec.decoder()
 let (d2, out) = zstddec.feed(d, chunk)      // as many times as you like
 let tail = zstddec.finish(d2)!              // once, at end of stream
