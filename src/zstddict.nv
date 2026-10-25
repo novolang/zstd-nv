@@ -34,6 +34,9 @@
 // `window_size` bytes, which is what the reference implementation does.
 
 use zstdseq
+use zstderror
+use zstdfse
+use zstdlit
 
 // A dictionary, parsed.
 //

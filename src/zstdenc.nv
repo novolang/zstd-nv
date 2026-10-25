@@ -49,6 +49,7 @@
 // including one designed to defeat the matcher.
 
 use zstddict
+use zstderror
 
 // How hard the encoder is asked to work: `1 ..= 22`.
 //

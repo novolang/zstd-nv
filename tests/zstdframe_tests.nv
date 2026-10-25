@@ -1,0 +1,267 @@
+// zstdframe_tests.nv — the API suite for the outside of a frame: the
+// magic numbers, the descriptor byte and the fields behind it, the
+// block header, skippable frames, and the dictionary container.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: zstd-nv.<module>.<fn>`.
+//
+// WHERE THE NUMBERS COME FROM.  Every value asserted below is read off
+// RFC 8878 itself rather than off a captured file, and the section is
+// named beside it:
+//
+//   § 3.1.1   the Zstandard magic, `0xFD2FB528`
+//   § 3.1.2   the sixteen skippable magics, `0x184D2A50 + tag`
+//   § 3.1.1.1.1  the Frame_Header_Descriptor's bit layout and the
+//                Frame_Content_Size field-size rule
+//   § 3.1.1.1.2  the Window_Descriptor's exponent-and-mantissa formula
+//   § 3.1.1.2 the three-byte block header, and the reserved type
+//   § 5       the dictionary magic, `0xEC30A437`
+//
+// The frames assembled here are assembled FROM those field
+// definitions — they are not bytes the reference tool emitted, and the
+// suite says so rather than implying a provenance it does not have.
+// The reference implementation's decode corpus is the oracle the row
+// on the grid names, and it arrives as a generated run beside this file
+// when the bodies land: each of its frames decoded, and its decoded
+// size and checksum compared.
+
+use std.test
+use std.bytes
+use zstdframe
+use zstderror
+use zstddict
+
+// A frame with a single-segment header, no checksum, no dictionary, and
+// one empty last raw block — the smallest thing § 3.1.1 calls a frame.
+//
+// `28 B5 2F FD` magic, `20` descriptor (single segment, so one
+// Frame_Content_Size byte and no Window_Descriptor), `00` content size,
+// then `01 00 00` — a three-byte block header whose low bit is
+// Last_Block, whose next two bits are Raw_Block, and whose remaining
+// twenty-one bits are a size of zero.
+fn minimal_frame() -> Bytes
+    bytes.from_hex("28b52ffd200001 0000".replace(" ", "")) ?? bytes.zeros(0)
+
+@test
+fn test_the_two_magic_numbers_are_the_ones_the_rfc_fixes() [io]
+    test.case("the Zstandard frame magic, 0xFD2FB528 (§ 3.1.1)")
+    test.assert(zstdframe.magic() == 4247762216)
+
+    test.case("the skippable base, 0x184D2A50 (§ 3.1.2)")
+    test.assert(zstdframe.skippable_magic_base() == 407710288)
+
+    test.case("and the sixteen skippable magics are the base plus a tag")
+    test.assert(zstdframe.frame_kind(407710288) == Some(ZstSkippableFrame))
+    test.assert(zstdframe.frame_kind(407710303) == Some(ZstSkippableFrame))
+    test.assert(zstdframe.frame_kind(4247762216) == Some(ZstStandardFrame))
+
+    test.case("one past the sixteen is not a frame at all")
+    test.assert(zstdframe.frame_kind(407710304) == None)
+    test.assert(zstdframe.frame_kind(0) == None)
+
+    test.case("the tag is the low nibble, and -1 for a magic that has none")
+    test.assert(zstdframe.skippable_tag(407710288) == 0)
+    test.assert(zstdframe.skippable_tag(407710302) == 14)
+    test.assert(zstdframe.skippable_tag(4247762216) == -1)
+
+@test
+fn test_the_descriptor_byte_fixes_the_header_s_length() [io]
+    test.case("descriptor 0x00: a window byte, no size, no dictionary")
+    // FCS flag 0 with Single_Segment clear means no content-size field
+    // at all (§ 3.1.1.1.3), so the header is magic + descriptor +
+    // window.
+    test.assert(zstdframe.header_length(0) == 6)
+
+    test.case("descriptor 0x20: single segment, so one size byte and no window")
+    test.assert(zstdframe.header_length(32) == 6)
+
+    test.case("descriptor 0x60: single segment with a two-byte size")
+    test.assert(zstdframe.header_length(96) == 7)
+
+    test.case("descriptor 0xE0: single segment with an eight-byte size")
+    test.assert(zstdframe.header_length(224) == 13)
+
+    test.case("descriptor 0x03: a four-byte dictionary identifier")
+    test.assert(zstdframe.header_length(3) == 10)
+
+    test.case("the reserved bit is refused before anything else is read")
+    test.assert(zstdframe.header_length(8) == -1)
+
+@test
+fn test_the_window_descriptor_is_an_exponent_and_a_mantissa() [io]
+    test.case("descriptor 0: exponent 0, mantissa 0 — the 1 KiB minimum")
+    test.assert(zstdframe.window_size_of(0) == 1024)
+    test.assert(zstdframe.min_window() == 1024)
+
+    test.case("mantissa alone adds eighths of the base")
+    // base = 1024, add = (1024 / 8) * 1 = 128.
+    test.assert(zstdframe.window_size_of(1) == 1152)
+    test.assert(zstdframe.window_size_of(7) == 1920)
+
+    test.case("the exponent doubles the base")
+    // exponent 1 is bits 7..3, so the byte is 8.
+    test.assert(zstdframe.window_size_of(8) == 2048)
+
+    test.case("and 8 MiB is the size a decoder is expected to manage")
+    test.assert(zstdframe.default_window_limit() == 8388608)
+
+@test
+fn test_a_frame_header_parses_to_the_fields_the_rfc_names() [io]
+    test.case("the empty header is every field at its absent value")
+    // Not a header any real frame produces — the identity a decoder
+    // starts from and a test compares against.
+    let zero = zstdframe.empty_header()
+    test.assert(zero.content_size == -1)
+    test.assert(zero.dictionary_id == 0)
+    test.assert(zero.window_size == 0)
+    test.assert(zero.has_checksum == false)
+    test.assert(zero.single_segment == false)
+    test.assert(zero.header_bytes == 0)
+
+    test.case("the minimal frame's header is six bytes")
+    match zstdframe.parse_header(minimal_frame(), 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            test.assert(h.header_bytes == 6)
+            test.assert(h.single_segment)
+            test.assert(h.has_checksum == false)
+            test.assert(h.dictionary_id == 0)
+            test.assert(h.content_size == 0)
+
+    test.case("a buffer that is not a frame is ZstBadMagic, not a guess")
+    match zstdframe.parse_header(bytes.zeros(16), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadMagic)
+
+    test.case("a buffer that stops inside the header is truncated")
+    match zstdframe.parse_header(bytes.from_hex("28b52ffd") ?? bytes.zeros(0), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+    test.case("a descriptor with the reserved bit set is refused by name")
+    let bad = bytes.from_hex("28b52ffd2800") ?? bytes.zeros(0)
+    match zstdframe.parse_header(bad, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstReservedBitSet)
+
+@test
+fn test_a_block_header_is_three_bytes_and_one_of_them_is_reserved() [io]
+    test.case("bit 0 is Last_Block, bits 1-2 the type, the rest the size")
+    match zstdframe.parse_block_header(1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            test.assert(h.is_last)
+            test.assert(h.kind == ZstRawBlock)
+            test.assert(h.size == 0)
+
+    test.case("type 1 is RLE and its size is the OUTPUT length")
+    match zstdframe.parse_block_header(802)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            // 802 = 0b1100100010: last 0, type 1, size 100.
+            test.assert(h.is_last == false)
+            test.assert(h.kind == ZstRleBlock)
+            test.assert(h.size == 100)
+
+    test.case("type 2 is a compressed block")
+    match zstdframe.parse_block_header(4)
+        Err(_) => test.assert(false)
+        Ok(h)  => test.assert(h.kind == ZstCompressedBlock)
+
+    test.case("type 3 is reserved and is refused (§ 3.1.1.2)")
+    match zstdframe.parse_block_header(6)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstReservedBlockType)
+
+    test.case("and 128 KiB is the ceiling every block type shares")
+    test.assert(zstdframe.max_block_size() == 131072)
+
+@test
+fn test_a_skippable_frame_is_eight_bytes_plus_its_content() [io]
+    test.case("the length is the size field plus magic plus size field")
+    test.assert(zstdframe.skippable_length(0) == 8)
+    test.assert(zstdframe.skippable_length(24) == 32)
+
+    test.case("the trailer is four bytes, not the whole XXH64")
+    test.assert(zstdframe.checksum_bytes() == 4)
+
+@test
+fn test_the_names_are_the_ones_a_message_prints() [io]
+    test.case("frame kinds")
+    test.assert(zstdframe.kind_name(ZstStandardFrame) == "zstandard")
+    test.assert(zstdframe.kind_name(ZstSkippableFrame) == "skippable")
+
+    test.case("block kinds")
+    test.assert(zstdframe.block_kind_name(ZstRawBlock) == "raw")
+    test.assert(zstdframe.block_kind_name(ZstRleBlock) == "rle")
+    test.assert(zstdframe.block_kind_name(ZstCompressedBlock) == "compressed")
+    test.assert(zstdframe.block_kind_name(ZstReservedBlock) == "reserved")
+
+@test
+fn test_a_dictionary_is_either_formatted_or_it_is_content() [io]
+    test.case("the dictionary magic, 0xEC30A437 (§ 5)")
+    test.assert(zstddict.magic() == 3962610743)
+
+    test.case("a buffer without the magic IS a dictionary — the raw content form")
+    match zstddict.parse(bytes.zeros(64))
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(d.formatted == false)
+            test.assert(d.id == 0)
+            test.assert(zstddict.content_length(d) == 64)
+
+    test.case("and its repeat offsets are the ones a frame starts from")
+    match zstddict.parse(bytes.zeros(8))
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(d.history.first == 1)
+            test.assert(d.history.second == 4)
+            test.assert(d.history.third == 8)
+
+    test.case("a raw content dictionary carries no tables")
+    let raw = zstddict.raw_content(bytes.zeros(32))
+    test.assert(zstddict.is_formatted(raw) == false)
+    test.assert(raw.literals == None)
+    test.assert(raw.sequences == None)
+
+    test.case("the identifier is readable without a parse")
+    test.assert(zstddict.id_of(bytes.zeros(8)) == 0)
+
+    test.case("a buffer that HAS the magic and then stops is refused")
+    match zstddict.parse(bytes.from_hex("37a430ec") ?? bytes.zeros(0))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == ZstBadDictionary)
+
+@test
+fn test_a_fault_names_the_frame_the_block_and_the_byte() [io]
+    test.case("all three positions, always")
+    let w = zstderror.here(1, 3, 41984)
+    test.assert(w.frame == 1)
+    test.assert(w.block == 3)
+    test.assert(w.offset == 41984)
+
+    test.case("a fault found in a frame header has no block")
+    let f = zstderror.fault(ZstBadMagic, zstderror.here(0, -1, 0))
+    test.assert(f.at.block == -1)
+    test.assert(f.kind == ZstBadMagic)
+
+    test.case("the kind's name is a stable hyphenated token")
+    test.assert(zstderror.kind_name(ZstBadMagic) == "bad-magic")
+    test.assert(zstderror.kind_name(ZstTruncatedFrame) == "truncated-frame")
+    test.assert(zstderror.kind_name(ZstReservedBlockType) == "reserved-block-type")
+
+    test.case("only two kinds say more bytes could help")
+    test.assert(zstderror.is_incomplete(ZstTruncatedFrame))
+    test.assert(zstderror.is_incomplete(ZstSourceFailed(IoNotFound)))
+    test.assert(zstderror.is_incomplete(ZstZeroOffset) == false)
+    test.assert(zstderror.is_incomplete(ZstWindowTooLarge(8388609, 8388608)) == false)
+
+    test.case("a window a caller would not budget for is not corruption")
+    test.assert(zstderror.is_corrupt(ZstWindowTooLarge(8388609, 8388608)) == false)
+    test.assert(zstderror.is_corrupt(ZstBadParameter(23)) == false)
+    test.assert(zstderror.is_corrupt(ZstZeroOffset))
+    test.assert(zstderror.is_corrupt(ZstChecksumMismatch(1, 2)))
+
+    test.case("and the message names the reason and the place")
+    let m = zstderror.fault(ZstZeroOffset, zstderror.here(0, 2, 900)).message()
+    test.assert(m != "")

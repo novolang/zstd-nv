@@ -4,6 +4,10 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.0.3 — 2026-10-25
+
+A file that names a sibling module's type, function or constant has the `use` line for that module (E2033, E2003).  No signature changed.
+
 ## 0.0.2 — 2026-09-12
 
 ### Changed — The README is rewritten in plain technical-writer prose; no signature changed.

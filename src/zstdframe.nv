@@ -41,6 +41,8 @@
 // fn main() [io]
 //     println("${zstdframe.kind_name(ZstStandardFrame)}")   // zstandard
 // ```
+use zstderror
+
 pub enum ZstFrameKind
     // Magic `0xFD2FB528`: a frame with compressed content in it
     // (RFC 8878 § 3.1.1).

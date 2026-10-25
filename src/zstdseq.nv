@@ -41,6 +41,7 @@
 // number.
 
 use zstdfse
+use zstderror
 
 // One sequence: literals, then a match.
 //

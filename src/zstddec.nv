@@ -70,6 +70,7 @@
 use zstderror
 use zstdframe
 use zstddict
+use zstdseq
 
 // A decoder between chunks.
 //

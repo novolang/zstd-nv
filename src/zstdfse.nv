@@ -36,6 +36,7 @@
 // the table size.
 
 use bitstream
+use zstderror
 
 // Which of the three symbol streams a table belongs to.
 //
