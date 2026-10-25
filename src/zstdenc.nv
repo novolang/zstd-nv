@@ -1,0 +1,439 @@
+// zstdenc.nv — the encoder, and an honest account of what it will be.
+//
+// WHAT IS BEING PROMISED HERE, AND WHAT IS NOT
+//
+// The decoder in this package is a port: RFC 8878 says exactly what a
+// frame means, the reference implementation's decode corpus says
+// whether this one agrees, and "correct" is a yes-or-no question.  An
+// encoder has no such target.  Any frame this package emits that the
+// reference decoder reads is a CORRECT frame; whether it is a GOOD one
+// is a question about ratio and speed, and the reference encoder is
+// about forty thousand lines of match finders, block splitters,
+// parameter tuning and multithreading that this package is not going to
+// reproduce.
+//
+// So the promise is bounded and it is written in the signature:
+//
+//   ONE THREAD.       No `[async]`, no cells, no parallelism of any
+//                     kind.  A `core` package could not spawn one if it
+//                     wanted to.
+//   ONE MATCH FINDER. A greedy hash-chain search — hash three bytes,
+//                     walk the chain, take the first match long enough,
+//                     emit it.  Not a lazy matcher, not an optimal
+//                     parser, no repeat-offset search.
+//   ONE BLOCK RULE.   Fixed-size blocks, `with_block_size`.  No block
+//                     splitting on content boundaries.
+//   HUFFMAN LITERALS, FSE SEQUENCES, with the predefined
+//                     distributions unless the block's own statistics
+//                     clearly beat them.  No table repetition analysis.
+//
+// WHAT A LEVEL MEANS HERE, THEN.  `ZstLevel` is `1 ..= 22` because that
+// is what every caller and every wire format expects, and it is honest
+// about what it changes: the window log, the hash table size, and how
+// far along a chain the matcher will walk.  It does NOT switch match
+// finders, because there is only one.  A caller asking for 19 gets a
+// valid frame that a reference decoder reads and that is larger than
+// the reference encoder's 19 — measurably so, and the README says
+// roughly how much rather than leaving a reader to find out.
+//
+// WHY SHIP IT AT ALL.  Because `.zst` output is a real requirement for
+// a tool that reads `.zst` input — a package manager that unpacks an
+// archive usually has to write one — and because a frame that
+// round-trips through the reference decoder is worth having long before
+// it is worth having a competitive ratio.  The row on the grid says
+// "decoder first", and this is what second looks like.
+//
+// THE OUTPUT IS ALWAYS VALID, AND `compress_bound` IS ALWAYS TRUE.  An
+// encoder that cannot find a match emits a raw block, so the worst case
+// is the input plus framing, and that bound holds for every input
+// including one designed to defeat the matcher.
+
+use zstddict
+
+// How hard the encoder is asked to work: `1 ..= 22`.
+//
+// A value rather than a bare integer so that a call site says what it
+// means and so that the range is checked once, where the number enters
+// the program, rather than at every use.  The field is public so an
+// encoder can read it and a test can assert on it; `level` is how one
+// is BUILT, because that is where the range is checked.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.balanced().number}")               // 3
+// ```
+pub struct ZstLevel
+    // The level number, `1 ..= 22`.
+    number: Int
+
+// A level from a number, checked.
+//
+// For the caller who has a number from a configuration file or a
+// command line.  Anything outside `1 ..= 22` is `ZstBadParameter`
+// carrying the number it refused.
+//
+// Level 0 is deliberately NOT accepted, and that is a difference from
+// the reference tool worth naming: `zstd -0` means "the default", which
+// is a command-line convenience rather than a level, and a library that
+// silently turned a 0 into a 3 would hide a caller's arithmetic error.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     match zstdenc.level(23)
+//         Ok(_)  => println("accepted")
+//         Err(_) => println("out of range")                 // this one
+// ```
+pub fn level(n: Int) -> Result<ZstLevel, ZstFault>
+    todo("zstd-nv.zstdenc.level")
+
+// Level 1: the fastest, and the smallest window.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.fastest().number}")                // 1
+// ```
+pub fn fastest() -> ZstLevel
+    todo("zstd-nv.zstdenc.fastest")
+
+// Level 3: the reference tool's default, and this package's.
+//
+// It is the default here for the same reason it is the reference
+// tool's: it is where the ratio curve flattens against the time curve,
+// and matching it means a frame this package produces is about the size
+// a reader expects from a `.zst`.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.balanced().number}")               // 3
+// ```
+pub fn balanced() -> ZstLevel
+    todo("zstd-nv.zstdenc.balanced")
+
+// Level 22: the largest window and the longest chain walk this encoder
+// will do.
+//
+// Named `smallest` after the intent rather than after the number, and
+// with the caveat that this encoder's 22 is not the reference encoder's
+// 22 — the module header says why, and the README says roughly how
+// much larger the output is.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.smallest().number}")               // 22
+// ```
+pub fn smallest() -> ZstLevel
+    todo("zstd-nv.zstdenc.smallest")
+
+// The level's number, for a caller writing it into a log line.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.level_number(zstdenc.fastest())}") // 1
+// ```
+pub fn level_number(l: ZstLevel) -> Int
+    todo("zstd-nv.zstdenc.level_number")
+
+// The window this level uses, in bytes.
+//
+// The number that ends up in the frame's `Window_Descriptor`, and the
+// number a DECODER of this package's output will have to find.  Worth
+// reading before choosing a level for output a small device has to read
+// back: level 1's window is 512 KiB and level 22's is 8 MiB, and a
+// microcontroller has neither.
+//
+// **This encoder never asks for more than
+// `zstdframe.default_window_limit`**, even at level 22, where the
+// reference encoder goes to 128 MiB under `--ultra`.  8 MiB is the size
+// RFC 8878 § 3.1.1.1.2 says a decoder should support, so a frame this
+// package writes is one every conforming decoder can read — which is
+// worth more than the last two percent of ratio.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.window_of(zstdenc.fastest())}")    // 524288
+// ```
+pub fn window_of(l: ZstLevel) -> Int
+    todo("zstd-nv.zstdenc.window_of")
+
+// An encoder mid-frame.
+//
+// The mirror of `ZstDecoder`: the host pushes content in and takes
+// frame bytes out, and the encoder is a value that is threaded forward.
+// The match table is the largest thing in it, and `with_table_log` is
+// how a caller that cannot afford the level's default sizes it down —
+// a smaller table finds fewer matches and produces a valid, larger
+// frame.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.pending(zstdenc.encoder(zstdenc.balanced()))}")   // 0
+// ```
+pub struct ZstEncoder
+    // The level this encoder was built at.
+    level: ZstLevel
+    // Where the machine is: before the header, mid-block, done.
+    state: Int
+    // Content not yet packed into a block.
+    pending: Bytes
+    // The hash chain's head table, `1 << table_log` entries.
+    heads: [Int]
+    // The chain links, one per window position.
+    chain: [Int]
+    // `log2` of the head table's size.
+    table_log: Int
+    // How many content bytes to put in one block.
+    block_size: Int
+    // Whether to write a content checksum in the trailer.
+    checksum: Bool
+    // The content size to declare in the header, or `-1` for none.
+    declared_size: Int
+    // The dictionary to compress against, or absent.
+    dictionary: ?ZstDict
+    // Content bytes taken so far.
+    taken: Int
+    // Frame bytes produced so far.
+    written: Int
+
+// An encoder at the start of a frame.
+//
+// No checksum, no declared content size, no dictionary, the level's
+// default table log and a 128 KiB block.  The five `with_` functions
+// change each of those.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.taken(zstdenc.encoder(zstdenc.balanced()))}")     // 0
+// ```
+pub fn encoder(l: ZstLevel) -> ZstEncoder
+    todo("zstd-nv.zstdenc.encoder")
+
+// Write a content checksum in the trailer.
+//
+// Off by default, which matches the reference tool: the four bytes are
+// cheap but the XXH64 over the whole content is not free, and a caller
+// whose transport already checksums — HTTPS, a package registry with
+// its own digest — is paying twice.  On for anything written to a disk
+// that has to be readable in five years.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     let e = zstdenc.with_checksum(zstdenc.encoder(zstdenc.balanced()))
+//     println("${zstdenc.taken(e)}")                        // 0
+// ```
+pub fn with_checksum(e: ZstEncoder) -> ZstEncoder
+    todo("zstd-nv.zstdenc.with_checksum")
+
+// Declare the content size in the frame header.
+//
+// Only possible when the caller knows it in advance, which is why it is
+// a parameter rather than something the encoder works out: a streaming
+// encoder writes the header before it has seen the content.  Worth
+// setting when it is known, because it lets a decoder preallocate
+// exactly once.
+//
+// `close` refuses with `ZstContentSizeMismatch` if the content did not
+// match what was declared — the encoder will not write a frame it knows
+// is wrong.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     let e = zstdenc.with_content_size(zstdenc.encoder(zstdenc.fastest()), 1024)
+//     println("${zstdenc.taken(e)}")                        // 0
+// ```
+pub fn with_content_size(e: ZstEncoder, n: Int) -> ZstEncoder
+    todo("zstd-nv.zstdenc.with_content_size")
+
+// Compress against a dictionary.
+//
+// The frame header then names the dictionary's identifier, so a decoder
+// that does not have it is told which one it needs rather than
+// producing nonsense.  A raw content dictionary contributes history
+// only; a formatted one also contributes its entropy tables.
+//
+// ```novo
+// use zstdenc
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     let d = zstddict.raw_content(bytes.zeros(64))
+//     let e = zstdenc.with_dictionary(zstdenc.encoder(zstdenc.balanced()), d)
+//     println("${zstdenc.taken(e)}")                        // 0
+// ```
+pub fn with_dictionary(e: ZstEncoder, d: ZstDict) -> ZstEncoder
+    todo("zstd-nv.zstdenc.with_dictionary")
+
+// Size the match table, in `log2` entries.
+//
+// The memory knob, separate from the level, because the two questions
+// are separate: the level says how hard to look and this says how much
+// to remember.  A caller on a small machine that still wants level 19's
+// window sets this down and gets a valid frame with a worse ratio.
+//
+// `ZstBadParameter` outside `10 ..= 24`.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     match zstdenc.with_table_log(zstdenc.encoder(zstdenc.balanced()), 30)
+//         Ok(_)  => println("sized")
+//         Err(_) => println("out of range")                 // this one
+// ```
+pub fn with_table_log(e: ZstEncoder, log: Int) -> Result<ZstEncoder, ZstFault>
+    todo("zstd-nv.zstdenc.with_table_log")
+
+// How many content bytes go in one block.
+//
+// `ZstBadParameter` above `zstdframe.max_block_size` or below 1 KiB.
+// Smaller blocks flush sooner, which matters for a caller streaming to
+// a socket, and cost ratio, because each block re-describes its tables.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     match zstdenc.with_block_size(zstdenc.encoder(zstdenc.fastest()), 16384)
+//         Ok(_)  => println("sized")                        // this one
+//         Err(_) => println("out of range")
+// ```
+pub fn with_block_size(e: ZstEncoder, n: Int) -> Result<ZstEncoder, ZstFault>
+    todo("zstd-nv.zstdenc.with_block_size")
+
+// Push content in; get back the encoder and whatever frame bytes are
+// finished.
+//
+// The mirror of `zstddec.feed`.  The first call emits the frame header;
+// after that a call emits a block whenever `block_size` content bytes
+// have accumulated, and nothing otherwise.  There is no relationship
+// between input length and output length.
+//
+// ```novo
+// use zstdenc
+// use std.bytes
+//
+// fn main() [io]
+//     let e = zstdenc.encoder(zstdenc.balanced())
+//     let (_, out) = zstdenc.push(e, bytes.zeros(0))
+//     println("${bytes.len(out) >= 0}")                      // true
+// ```
+pub fn push(e: ZstEncoder, chunk: Bytes) -> (ZstEncoder, Bytes)
+    todo("zstd-nv.zstdenc.push")
+
+// Close the frame: the last block, and the trailer.
+//
+// `ZstContentSizeMismatch` when `with_content_size` declared a size the
+// content did not match.  Otherwise the frame is complete and a
+// reference decoder reads it.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     match zstdenc.close(zstdenc.encoder(zstdenc.balanced()))
+//         Ok(_)  => println("a frame")                      // this one
+//         Err(_) => println("declared size not met")
+// ```
+pub fn close(e: ZstEncoder) -> Result<Bytes, ZstFault>
+    todo("zstd-nv.zstdenc.close")
+
+// Content bytes taken so far.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.taken(zstdenc.encoder(zstdenc.fastest()))}")      // 0
+// ```
+pub fn taken(e: ZstEncoder) -> Int
+    todo("zstd-nv.zstdenc.taken")
+
+// Content bytes accepted but not yet packed into a block.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.pending(zstdenc.encoder(zstdenc.fastest()))}")    // 0
+// ```
+pub fn pending(e: ZstEncoder) -> Int
+    todo("zstd-nv.zstdenc.pending")
+
+// Compress a whole buffer into a whole frame.
+//
+// `encoder` + one `push` + `close`, for the caller who has the bytes
+// and wants the bytes.  Declares the content size, because it knows it,
+// and writes no checksum, because the caller who wants one uses the
+// streaming form.
+//
+// ```novo
+// use zstdenc
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdenc.compress(bytes.zeros(0), zstdenc.balanced())
+//         Ok(_)  => println("a frame")                      // this one
+//         Err(_) => println("refused")
+// ```
+pub fn compress(data: Bytes, l: ZstLevel) -> Result<Bytes, ZstFault>
+    todo("zstd-nv.zstdenc.compress")
+
+// The largest frame `n` content bytes can produce.
+//
+// The bound a caller sizing an output buffer needs, and it is a real
+// bound rather than an estimate: an encoder that finds no match at all
+// emits raw blocks, so the worst case is the content plus a frame
+// header plus three bytes per block plus the trailer.  Data designed to
+// defeat the matcher hits it and does not exceed it.
+//
+// ```novo
+// use zstdenc
+//
+// fn main() [io]
+//     println("${zstdenc.compress_bound(0) > 0}")           // true
+// ```
+pub fn compress_bound(n: Int) -> Int
+    todo("zstd-nv.zstdenc.compress_bound")
+
+// A skippable frame carrying arbitrary bytes.
+//
+// The format's one extension point, and the only way to put something
+// in a `.zst` file that a decoder will pass over: a seek table, a
+// provenance record, an application's own index.  `tag` is the four-bit
+// value in the magic's low nibble; the seek-table convention uses 14.
+//
+// `ZstBadParameter` for a tag outside `0 ..= 15`.
+//
+// ```novo
+// use zstdenc
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdenc.skippable_frame(14, bytes.zeros(8))
+//         Ok(b)  => println("${bytes.len(b)}")              // 16
+//         Err(_) => println("bad tag")
+// ```
+pub fn skippable_frame(tag: Int, content: Bytes) -> Result<Bytes, ZstFault>
+    todo("zstd-nv.zstdenc.skippable_frame")

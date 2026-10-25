@@ -1,0 +1,395 @@
+// zstdframe.nv — the outside of a Zstandard frame: the two magic
+// numbers, the descriptor byte and the five optional fields behind it,
+// the block header, and the trailer.
+//
+// A ZSTANDARD FILE IS A SEQUENCE OF FRAMES, and that is the first thing
+// this module exists to say.  RFC 8878 § 3.1 defines a *file* as one or
+// more frames back to back, of two kinds that may be interleaved
+// freely: Zstandard frames, which carry compressed content, and
+// skippable frames, which carry anything at all and which a decoder is
+// REQUIRED to pass over.  A reader that stopped after the first frame,
+// or that refused the second magic number, would refuse files the
+// format calls valid — and `.zst` files with a skippable seek table in
+// front of them are ordinary.
+//
+// THE HEADER IS BETWEEN TWO AND FOURTEEN BYTES, and every byte after
+// the first is optional.  The descriptor says which of the four fields
+// follow, so parsing it is a two-step: read one byte, learn how many
+// more you need, read those.  `header_length` is the second step made
+// public, because a feed-and-drain decoder has to know how many bytes
+// to wait for before it can ask for a parse — it cannot back up.
+//
+// THE WINDOW SIZE IS THE ONE NUMBER A CALLER MUST ACT ON.  Everything
+// else in the header is description; `Window_Descriptor` is a demand,
+// because the decoder needs that many bytes of history to resolve the
+// frame's back-references and there is no way to decode with less.  The
+// format permits up to a 3.75 GiB window, which no caller wants to
+// discover by allocating one, so `window_size` is public and separate
+// from the parse: a caller reads it, compares it against its own
+// budget, and decides.  `zstddec.with_window_limit` is the same
+// decision made once for a whole decoder.
+//
+// EVERY NUMBER IN THIS HEADER IS LITTLE-ENDIAN, including the magic,
+// which is why `FD2FB528` appears on disk as `28 B5 2F FD`.  The
+// functions here take and answer the values, not the bytes.
+
+// Which of the two frame kinds a magic number begins.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.kind_name(ZstStandardFrame)}")   // zstandard
+// ```
+pub enum ZstFrameKind
+    // Magic `0xFD2FB528`: a frame with compressed content in it
+    // (RFC 8878 § 3.1.1).
+    ZstStandardFrame
+    // Magic `0x184D2A50` through `0x184D2A5F`: four bytes of magic, a
+    // four-byte little-endian size, and that many bytes of content a
+    // decoder must ignore (§ 3.1.2).  The low nibble is free for an
+    // application to use as a tag, and `skippable_tag` reads it.
+    ZstSkippableFrame
+
+// The kind's name, for a message.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.kind_name(ZstSkippableFrame)}")  // skippable
+// ```
+pub fn kind_name(k: ZstFrameKind) -> Str
+    todo("zstd-nv.zstdframe.kind_name")
+
+// The Zstandard frame magic, `0xFD2FB528`.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.magic()}")                       // 4247762216
+// ```
+pub fn magic() -> Int
+    todo("zstd-nv.zstdframe.magic")
+
+// The base of the sixteen skippable magic numbers, `0x184D2A50`.
+//
+// A skippable frame's magic is this value with a four-bit tag in its
+// low nibble, so the test is a mask rather than an equality — which is
+// the mistake a reader writing one by hand makes first.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.skippable_magic_base()}")        // 407710288
+// ```
+pub fn skippable_magic_base() -> Int
+    todo("zstd-nv.zstdframe.skippable_magic_base")
+
+// Which kind a magic number begins, or `None` for neither.
+//
+// The sniff a caller makes on four bytes it has not decided about yet,
+// and the first thing the decoder does with a frame.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     match zstdframe.frame_kind(407710293)
+//         Some(_) => println("a frame")                     // this one
+//         None    => println("not Zstandard")
+// ```
+pub fn frame_kind(magic_le: Int) -> ?ZstFrameKind
+    todo("zstd-nv.zstdframe.frame_kind")
+
+// The four-bit tag in a skippable frame's magic, `0 ..= 15`.
+//
+// The format assigns it no meaning, which is the point: it is where an
+// application puts its own frame type, and the seek-table convention
+// every long `.zst` file uses picks `0xE`.  Answers `-1` for a magic
+// that is not a skippable one.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.skippable_tag(407710302)}")      // 14
+// ```
+pub fn skippable_tag(magic_le: Int) -> Int
+    todo("zstd-nv.zstdframe.skippable_tag")
+
+// A parsed frame header.
+//
+// Every field is a decoded value rather than the bits that carried it,
+// because the bit layout is the format's business and the numbers are
+// the caller's.  The two that a caller acts on are `window_size`, which
+// is memory it has to find, and `content_size`, which is a length it
+// can preallocate against — and both are here rather than behind an
+// accessor so that a caller can read them without a call.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     let h = zstdframe.empty_header()
+//     println("${h.has_checksum}")                          // false
+// ```
+pub struct ZstFrameHeader
+    // The window the frame's back-references reach into, in bytes.
+    // Derived from `Window_Descriptor`'s exponent and mantissa
+    // (§ 3.1.1.1.2), or from `content_size` when
+    // `single_segment` is set and there is no descriptor byte.
+    window_size: Int
+    // The decompressed size of the frame's content, or `-1` when the
+    // frame does not declare one.  § 3.1.1.1.3 makes the field
+    // optional and, when present, binding: a frame that produces a
+    // different number of bytes is corrupt.
+    content_size: Int
+    // The dictionary this frame was compressed against, or 0 for none.
+    // A frame naming one the caller has not supplied still decodes as
+    // far as its raw blocks go — the refusal comes where the tables
+    // are needed.
+    dictionary_id: Int
+    // Whether the frame is one segment: the whole content is one
+    // block-run with no window smaller than itself, which is what
+    // `--single-thread` on a small input produces.  The header then
+    // carries no `Window_Descriptor` at all.
+    single_segment: Bool
+    // Whether a four-byte `Content_Checksum` follows the last block.
+    has_checksum: Bool
+    // How many bytes this header occupied, magic included: `5 ..= 18`.
+    // What a caller advancing its own cursor needs, and what
+    // `header_length` predicted.
+    header_bytes: Int
+
+// A header with every field at its "absent" value.
+//
+// The identity a decoder starts from and a test compares against; not
+// a header any frame produces, because a real one has at least a
+// window.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.empty_header().content_size}")   // -1
+// ```
+pub fn empty_header() -> ZstFrameHeader
+    todo("zstd-nv.zstdframe.empty_header")
+
+// How many bytes the header occupies, from its descriptor byte alone.
+//
+// **The function a streaming decoder cannot do without.**  A frame
+// header is between 2 and 14 bytes after the magic and the descriptor
+// says which, so a decoder holding only the first five bytes of a frame
+// asks this how many more to wait for.  Counted from the first byte of
+// the magic, so the answer is `5 ..= 18`.
+//
+// Answers `-1` for a descriptor whose reserved bit is set, which is the
+// one thing that can be wrong about a descriptor byte on its own.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.header_length(0)}")              // 6
+// ```
+pub fn header_length(descriptor: Int) -> Int
+    todo("zstd-nv.zstdframe.header_length")
+
+// Parse a frame header out of bytes that contain a whole one.
+//
+// `src` is the caller's buffer and `at` the offset of the magic in it.
+// Refuses rather than guesses: `ZstBadMagic` for bytes that are not a
+// Zstandard frame, `ZstReservedBitSet` for a descriptor with bit 3 set,
+// `ZstTruncatedFrame` for a buffer that stops inside the header.
+//
+// It does NOT check the window against any budget — that is
+// `window_size` and the caller's decision, or
+// `zstddec.with_window_limit` for a caller that made the decision once.
+//
+// ```novo
+// use zstdframe
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdframe.parse_header(bytes.zeros(8), 0)
+//         Ok(_)  => println("a header")
+//         Err(_) => println("not Zstandard")                // this one
+// ```
+pub fn parse_header(src: Bytes, at: Int) -> Result<ZstFrameHeader, ZstFault>
+    todo("zstd-nv.zstdframe.parse_header")
+
+// The window size a `Window_Descriptor` byte asks for.
+//
+// § 3.1.1.1.2's arithmetic, made public because it is the one
+// calculation a caller may want to run on a header it has not parsed:
+// the exponent is the top five bits and the mantissa the bottom three,
+// `base` is `1 << (10 + exponent)`, and the answer is
+// `base + (base / 8) * mantissa`.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.window_size_of(0)}")             // 1024
+// ```
+pub fn window_size_of(descriptor: Int) -> Int
+    todo("zstd-nv.zstdframe.window_size_of")
+
+// The smallest window the format permits: 1 KiB.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.min_window()}")                  // 1024
+// ```
+pub fn min_window() -> Int
+    todo("zstd-nv.zstdframe.min_window")
+
+// The window every conforming decoder is expected to manage: 8 MiB.
+//
+// The format permits far more — the descriptor can ask for 3.75 GiB —
+// but § 3.1.1.1.2 sets 8 MiB as the size a decoder should support, and
+// the reference encoder never exceeds it below level 20.  It is the
+// default ceiling `zstddec.inflater` starts with, and the number a
+// caller raising the limit is raising it from.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.default_window_limit()}")        // 8388608
+// ```
+pub fn default_window_limit() -> Int
+    todo("zstd-nv.zstdframe.default_window_limit")
+
+// What kind of block a block header describes.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.block_kind_name(ZstRawBlock)}")  // raw
+// ```
+pub enum ZstBlockKind
+    // The block's bytes ARE the content, uncompressed.  What a frame
+    // falls back to for data that does not compress, and the only
+    // block type a decoder with no entropy tables can read.
+    ZstRawBlock
+    // One byte, repeated `Block_Size` times.  The whole block is that
+    // byte; `Block_Size` is the length of the OUTPUT rather than of
+    // the block, which is the one place in the format where it is.
+    ZstRleBlock
+    // Literals and sequences, entropy-coded.  The block type this
+    // package's other five modules are about.
+    ZstCompressedBlock
+    // Type 3.  § 3.1.1.2 reserves it, and a decoder that met one has
+    // stopped reading Zstandard.
+    ZstReservedBlock
+
+// The block kind's name, for a message.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.block_kind_name(ZstRleBlock)}")  // rle
+// ```
+pub fn block_kind_name(k: ZstBlockKind) -> Str
+    todo("zstd-nv.zstdframe.block_kind_name")
+
+// A block header: three bytes, read as one little-endian number.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     match zstdframe.parse_block_header(1)
+//         Ok(h)  => println("${h.is_last}")                 // true
+//         Err(_) => println("reserved")
+// ```
+pub struct ZstBlockHeader
+    // Whether this is the last block of the frame.  Bit 0.
+    is_last: Bool
+    // What kind.  Bits 1 and 2.
+    kind: ZstBlockKind
+    // Bits 3 to 23.  The number of bytes the block occupies for a raw
+    // or compressed block, and the number of bytes it PRODUCES for an
+    // RLE block.
+    size: Int
+
+// Parse a block header from its three bytes read as a little-endian
+// integer.
+//
+// Takes the number rather than the bytes because a decoder reading
+// three bytes out of its own buffer already has it, and because the
+// awkward part of this header is the bit layout rather than the read.
+//
+// Refuses `ZstReservedBlockType` for type 3.  It cannot refuse an
+// oversized block on its own — the ceiling is the smaller of the
+// window and 128 KiB, and this function does not know the window — so
+// `zstddec` is where `ZstBlockTooLarge` is raised.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     match zstdframe.parse_block_header(4)
+//         Ok(h)  => println("${h.size}")                    // 0
+//         Err(_) => println("reserved")
+// ```
+pub fn parse_block_header(three_bytes_le: Int) -> Result<ZstBlockHeader, ZstFault>
+    todo("zstd-nv.zstdframe.parse_block_header")
+
+// The largest block any frame may contain: 128 KiB.
+//
+// § 3.1.1.2 caps `Block_Maximum_Size` at the smaller of this and the
+// frame's window size, and both halves of that rule matter: a frame
+// with a 16 KiB window may not carry a 100 KiB block even though the
+// absolute cap would allow it.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.max_block_size()}")              // 131072
+// ```
+pub fn max_block_size() -> Int
+    todo("zstd-nv.zstdframe.max_block_size")
+
+// The size of the trailing `Content_Checksum`, in bytes: 4.
+//
+// The checksum is the LOW four bytes of an XXH64 over the whole
+// decoded content, not the whole 64-bit value — which is the detail a
+// reader comparing against `zstd -l`'s output needs, and the reason
+// `zstdxxh.truncate32` exists.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.checksum_bytes()}")              // 4
+// ```
+pub fn checksum_bytes() -> Int
+    todo("zstd-nv.zstdframe.checksum_bytes")
+
+// The length of a skippable frame, magic and size field included.
+//
+// `size_field` is the four-byte little-endian number that follows the
+// magic, and the answer is it plus eight.  A decoder that has those
+// eight bytes can advance past the whole frame without reading any of
+// its content, which is what "skippable" means and what makes a seek
+// table cheap to step over.
+//
+// ```novo
+// use zstdframe
+//
+// fn main() [io]
+//     println("${zstdframe.skippable_length(24)}")          // 32
+// ```
+pub fn skippable_length(size_field: Int) -> Int
+    todo("zstd-nv.zstdframe.skippable_length")

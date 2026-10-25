@@ -1,0 +1,501 @@
+// zstdfse.nv — Finite State Entropy: the tables the three sequence
+// streams are decoded through, and the one place in this package where
+// a bit stream is read forward.
+//
+// WHAT FSE IS, IN ONE PARAGRAPH.  A symbol's ideal code length is
+// rarely a whole number of bits, and Huffman rounds it up; FSE does
+// not.  A table of `1 << accuracy_log` states is shared out among the
+// symbols in proportion to how often each occurs, so a symbol with
+// three eighths of the states costs about 1.4 bits.  Decoding is a walk:
+// the current state names a symbol and says how many bits to read, and
+// those bits plus a baseline give the next state.  That is the whole
+// mechanism, and everything below is bookkeeping around it.
+//
+// THE TABLE DESCRIPTION IS READ FORWARD, AND IT IS THE ONLY THING IN
+// ZSTANDARD THAT IS.  RFC 8878 § 4.1.1 reads the accuracy log and the
+// normalised counts from a bit stream that runs low bits first from the
+// first byte — which is `BitsLsbFirst`, exactly DEFLATE's order.  So
+// `read_table_description` takes and answers bitstream-nv's
+// `BitReader`, and this package declares no bit reader of its own.
+//
+// The three SEQUENCE streams and the Huffman-coded literals are read
+// BACKWARD, from the last byte of their section down, and bitstream-nv
+// has no such order today.  Those reads are therefore below this
+// package's public surface: `decode_sequences` takes the bytes and
+// answers the sequences, and the accumulator it walks them with is not
+// in any signature here.  The README's "What bitstream-nv still owes
+// this package" says what would change when the third order lands, and
+// it is a small change — a `BitOrder` variant and a constructor — not a
+// redesign.
+//
+// A NORMALISED COUNT OF `-1` IS "LESS THAN ONE".  § 4.1.1 gives a
+// symbol that occurs but occurs rarely a count of minus one, which
+// takes one state and is placed last.  It is not an error value and a
+// reader of the counts array has to know that; every other count is
+// zero or positive and they sum, with the minus ones counted as one, to
+// the table size.
+
+use bitstream
+
+// Which of the three symbol streams a table belongs to.
+//
+// The three differ in their maximum accuracy log, their alphabet size
+// and their predefined distribution, so almost every function in this
+// module takes one.  Passing the wrong one does not fail — it decodes a
+// different, plausible stream — which is why this is a type and not an
+// integer.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.stream_name(ZstOffsetStream)}")    // offsets
+// ```
+pub enum ZstSeqStream
+    // Literal lengths: how many literals precede each match.  36
+    // symbols, accuracy log at most 9.
+    ZstLiteralLengthStream
+    // Offsets, as a code whose value is the number of extra bits.  32
+    // symbols, accuracy log at most 8 — the smallest of the three,
+    // because an offset's information is mostly in its extra bits.
+    ZstOffsetStream
+    // Match lengths.  53 symbols, accuracy log at most 9.
+    ZstMatchLengthStream
+
+// The stream's name, for a message.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.stream_name(ZstMatchLengthStream)}")   // match-lengths
+// ```
+pub fn stream_name(s: ZstSeqStream) -> Str
+    todo("zstd-nv.zstdfse.stream_name")
+
+// Where a stream's table for this block comes from.
+//
+// The two bits in the `Symbol_Compression_Modes` byte, as a value
+// (§ 3.1.1.3.2.1.1).  Two of the four are back-references — the
+// predefined distribution and the previous block's table — which is why
+// a decoder cannot decode a compressed block in isolation and why
+// `zstddec` carries the tables from block to block.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.mode_name(ZstRepeatMode)}")        // repeat
+// ```
+pub enum ZstFseMode
+    // Mode 0: the distribution the specification fixes for this
+    // stream.  No table description in the block at all.
+    ZstPredefinedMode
+    // Mode 1: one byte follows, and every sequence in the block uses
+    // that symbol.  A table with one state.
+    ZstRleMode
+    // Mode 2: an FSE table description follows, read by
+    // `read_table_description`.
+    ZstFseCompressedMode
+    // Mode 3: use the table the previous compressed block in this
+    // frame left.  `ZstNoPreviousFseTable` when there was none — which
+    // is the fault a decoder that started mid-frame gets, and the
+    // reason a Zstandard stream cannot be resumed at a block boundary.
+    ZstRepeatMode
+
+// The mode's name, for a message.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.mode_name(ZstPredefinedMode)}")    // predefined
+// ```
+pub fn mode_name(m: ZstFseMode) -> Str
+    todo("zstd-nv.zstdfse.mode_name")
+
+// The three modes a `Symbol_Compression_Modes` byte declares.
+//
+// The order in the byte is literal lengths (bits 7-6), offsets (5-4),
+// match lengths (3-2), and bits 1-0 are reserved and must be zero —
+// which is *not* the order the tables then appear in the block, and is
+// not the order the sequences are decoded in either.  Three different
+// orders for three things is the part of this format that catches
+// everybody, so it is one function with three named results rather than
+// three calls a caller could get out of step.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.modes_of(0)
+//         Ok(m)  => println("${zstdfse.mode_name(m.offsets)}")   // predefined
+//         Err(_) => println("reserved bits set")
+// ```
+pub fn modes_of(byte: Int) -> Result<ZstSeqModes, ZstFault>
+    todo("zstd-nv.zstdfse.modes_of")
+
+// The three modes, named.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.modes_of(0)
+//         Ok(m)  => println("${zstdfse.mode_name(m.literal_lengths)}")
+//         Err(_) => println("reserved")
+// ```
+pub struct ZstSeqModes
+    // Bits 7-6.
+    literal_lengths: ZstFseMode
+    // Bits 5-4.
+    offsets: ZstFseMode
+    // Bits 3-2.
+    match_lengths: ZstFseMode
+
+// The order the three table descriptions appear in the block.
+//
+// Literal lengths, then offsets, then match lengths — which is the
+// order of the mode bits and NOT the order the sequences are decoded
+// in.  A list rather than a comment because a decoder loops over it,
+// and a loop over a list the specification owns cannot drift from the
+// specification the way a hand-written sequence of three calls can.
+//
+// ```novo
+// use zstdfse
+// use std.list
+//
+// fn main() [io]
+//     println("${list.len(zstdfse.table_order())}")         // 3
+// ```
+pub fn table_order() -> [ZstSeqStream]
+    todo("zstd-nv.zstdfse.table_order")
+
+// A decoding table: the walk, flattened.
+//
+// One entry per state, and each entry is the three numbers the walk
+// needs — which symbol this state names, how many bits to read next,
+// and the baseline those bits are added to.  Building them from the
+// normalised counts is what `build` does and is the awkward half of
+// FSE; walking them afterwards is three array reads.
+//
+// The three lists are the same length, `1 << accuracy_log`, and they
+// are public because a caller checking this package against the
+// reference implementation's `FSE_buildDTable` needs to compare them
+// entry by entry.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.predefined(ZstOffsetStream).accuracy_log}")   // 5
+// ```
+pub struct ZstFseTable
+    // Which stream this table decodes.  Carried so that a table handed
+    // to the wrong stream can be refused rather than silently
+    // producing a different, plausible answer.
+    stream: ZstSeqStream
+    // `log2` of the number of states: `0 ..= 9`.
+    accuracy_log: Int
+    // The symbol each state names.  Length `1 << accuracy_log`.
+    symbols: [Int]
+    // How many bits each state reads before the next transition.
+    bits: [Int]
+    // The baseline each state's bits are added to, giving the next
+    // state.
+    baselines: [Int]
+
+// The distribution the specification fixes for a stream.
+//
+// § 3.1.1.3.2.2's three tables, which `ZstPredefinedMode` selects and
+// which are also what a decoder starts a frame with.  They are in the
+// format rather than in the data because a short block cannot afford
+// to carry a table description, and a great many blocks are short.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.predefined(ZstLiteralLengthStream).accuracy_log}")   // 6
+// ```
+pub fn predefined(s: ZstSeqStream) -> ZstFseTable
+    todo("zstd-nv.zstdfse.predefined")
+
+// A one-state table naming one symbol, for `ZstRleMode`.
+//
+// Every sequence in the block reads this symbol and no bits at all.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.rle_table(ZstMatchLengthStream, 4).accuracy_log}")   // 0
+// ```
+pub fn rle_table(s: ZstSeqStream, symbol: Int) -> ZstFseTable
+    todo("zstd-nv.zstdfse.rle_table")
+
+// **Read an FSE table description from the forward bit stream.**
+//
+// THE ONE PLACE bitstream-nv IS NAMED IN THIS PACKAGE'S SURFACE, and
+// the reason the dependency is real.  § 4.1.1's description is a
+// forward, low-bits-first stream: four bits of `accuracy_log - 5`, then
+// one normalised count per symbol read with a width that narrows as the
+// remaining probability does, with a two-bit repeat flag after every
+// zero count.  `BitsLsbFirst` is exactly that order.
+//
+// Answers the table and the reader positioned after it — the
+// description does not say how long it is, so a caller cannot skip it
+// without decoding it, and the reader is how the caller learns where
+// the next section starts.
+//
+// Refuses `ZstAccuracyLogTooLarge` for a log over the stream's maximum
+// and `ZstBadNormalizedCounts` for counts that do not sum to the table
+// size, both carrying the numbers a person reading the bytes by hand
+// needs.
+//
+// ```novo
+// use zstdfse
+// use bitstream
+// use std.bytes
+//
+// fn main() [io]
+//     let r = bitstream.reader(bytes.zeros(4), BitsLsbFirst)
+//     match zstdfse.read_table_description(r, ZstOffsetStream)
+//         Ok(_)  => println("a table")
+//         Err(_) => println("not one")                      // this one
+// ```
+pub fn read_table_description(r: BitReader, s: ZstSeqStream) -> Result<ZstFseRead, ZstFault>
+    todo("zstd-nv.zstdfse.read_table_description")
+
+// A table description that was read: the table, and where the reader
+// ended up.
+//
+// A struct rather than a tuple because the reader is the load-bearing
+// half — a caller that dropped it would have no way to find the next
+// section — and a named field is harder to drop than a second tuple
+// element.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.predefined(ZstOffsetStream).accuracy_log}")   // 5
+// ```
+pub struct ZstFseRead
+    // The table the description built.
+    table: ZstFseTable
+    // The reader, positioned at the first bit after the description.
+    rest: BitReader
+
+// Build a decoding table from normalised counts a caller already has.
+//
+// The half of `read_table_description` that is not reading: the state
+// spreading rule of § 4.1.1, which walks the table with a step of
+// `(size >> 1) + (size >> 3) + 3` and places low-probability symbols at
+// the end.  Public because a dictionary supplies its tables as counts
+// rather than as a description, and because it is the function a test
+// against the specification's own worked example calls.
+//
+// `counts` is one entry per symbol, with `-1` meaning "less than one"
+// and zero meaning "does not occur".
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.build(ZstOffsetStream, 5, [1, 1])
+//         Ok(_)  => println("built")
+//         Err(_) => println("counts do not sum")            // this one
+// ```
+pub fn build(s: ZstSeqStream, accuracy_log: Int, counts: [Int]) -> Result<ZstFseTable, ZstFault>
+    todo("zstd-nv.zstdfse.build")
+
+// The largest accuracy log this stream permits: 9, 8, 9.
+//
+// § 4.1.1's per-stream maximum, and the number `read_table_description`
+// refuses against.  A log over it is almost always a misread field
+// rather than an ambitious encoder.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.max_accuracy_log(ZstOffsetStream)}")   // 8
+// ```
+pub fn max_accuracy_log(s: ZstSeqStream) -> Int
+    todo("zstd-nv.zstdfse.max_accuracy_log")
+
+// The largest symbol this stream's alphabet has: 35, 31, 52.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.max_symbol(ZstLiteralLengthStream)}")  // 35
+// ```
+pub fn max_symbol(s: ZstSeqStream) -> Int
+    todo("zstd-nv.zstdfse.max_symbol")
+
+// How many states a table has: `1 << accuracy_log`.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.state_count(zstdfse.predefined(ZstOffsetStream))}")   // 32
+// ```
+pub fn state_count(t: ZstFseTable) -> Int
+    todo("zstd-nv.zstdfse.state_count")
+
+// One step of the walk: the symbol this state names, and what the
+// next state costs.
+//
+// The three array reads a decoder does per symbol, as one call, so
+// that a caller stepping a table by hand — a test, a tool printing a
+// block's sequences — cannot read the three lists out of step.
+// Answers `None` for a state outside the table.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.step(zstdfse.predefined(ZstOffsetStream), 0)
+//         Some(s) => println("${s.symbol >= 0}")            // true
+//         None    => println("no such state")
+// ```
+pub fn step(t: ZstFseTable, state: Int) -> ?ZstFseStep
+    todo("zstd-nv.zstdfse.step")
+
+// What a state names and what the transition out of it costs.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.step(zstdfse.predefined(ZstMatchLengthStream), 1)
+//         Some(s) => println("${s.bits >= 0}")              // true
+//         None    => println("no such state")
+// ```
+pub struct ZstFseStep
+    // The symbol this state names.
+    symbol: Int
+    // How many bits to read before the next transition, `0 ..= 9`.
+    bits: Int
+    // What those bits are added to, giving the next state.
+    baseline: Int
+
+// The three tables a compressed block decodes its sequences with.
+//
+// Carried from block to block by the decoder, because `ZstRepeatMode`
+// is a back-reference to whatever the last compressed block left here.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.start_tables().literal_lengths.accuracy_log}")   // 6
+// ```
+pub struct ZstSeqTables
+    // The literal-length table in force.
+    literal_lengths: ZstFseTable
+    // The offset table in force.
+    offsets: ZstFseTable
+    // The match-length table in force.
+    match_lengths: ZstFseTable
+    // Whether any compressed block has set these yet.  False at the
+    // start of a frame, which is what makes `ZstRepeatMode` a fault
+    // there rather than a silent use of the predefined tables.
+    established: Bool
+
+// The three predefined tables, not yet established.
+//
+// What a decoder starts each frame with: usable by
+// `ZstPredefinedMode`, and refused by `ZstRepeatMode` because nothing
+// has repeated yet.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.start_tables().established}")      // false
+// ```
+pub fn start_tables() -> ZstSeqTables
+    todo("zstd-nv.zstdfse.start_tables")
+
+// The table a mode selects, given what came before.
+//
+// The whole of § 3.1.1.3.2.1.1's rule in one place: predefined answers
+// the specification's table, RLE the one-symbol table, repeat the
+// previous block's, and `ZstFseCompressedMode` is the one mode this
+// cannot answer because its table is in the bytes — a caller gets
+// `None` and calls `read_table_description`.
+//
+// `ZstNoPreviousFseTable` for a repeat with nothing to repeat.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     match zstdfse.table_for(ZstPredefinedMode, ZstOffsetStream, zstdfse.start_tables())
+//         Err(_) => println("nothing to repeat")
+//         Ok(t)  =>
+//             match t
+//                 Some(_) => println("the predefined table")    // this one
+//                 None    => println("it is in the bytes")
+// ```
+pub fn table_for(m: ZstFseMode, s: ZstSeqStream,
+                 prev: ZstSeqTables) -> Result<?ZstFseTable, ZstFault>
+    todo("zstd-nv.zstdfse.table_for")
+
+// The three tables with one stream's table replaced.
+//
+// Answers a new set rather than editing one, because these are values
+// and the decoder threads them forward.  Sets `established`.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     let t = zstdfse.predefined(ZstOffsetStream)
+//     println("${zstdfse.with_table(zstdfse.start_tables(), t).established}")   // true
+// ```
+pub fn with_table(prev: ZstSeqTables, t: ZstFseTable) -> ZstSeqTables
+    todo("zstd-nv.zstdfse.with_table")
+
+// How many sequences a block declares, and how many bytes said so.
+//
+// § 3.1.1.3.2.1's variable-length count: one byte below 128, two up to
+// 32,767, three above that, and a first byte of zero means the block
+// has no sequences at all and its literals ARE its content.  The byte
+// count is answered because a caller advancing its own cursor needs it
+// and cannot derive it from the value alone — 128 and 0x8080 are both
+// reachable.
+//
+// ```novo
+// use zstdfse
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdfse.sequence_count(bytes.zeros(1), 0)
+//         Ok(c)  => println("${c.count}")                   // 0
+//         Err(_) => println("truncated")
+// ```
+pub fn sequence_count(src: Bytes, at: Int) -> Result<ZstSeqCount, ZstFault>
+    todo("zstd-nv.zstdfse.sequence_count")
+
+// A sequence count and the width of the field that carried it.
+//
+// ```novo
+// use zstdfse
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdfse.sequence_count(bytes.zeros(1), 0)
+//         Ok(c)  => println("${c.field_bytes}")             // 1
+//         Err(_) => println("truncated")
+// ```
+pub struct ZstSeqCount
+    // How many sequences the block has.  Zero is legal and common.
+    count: Int
+    // How many bytes the field occupied: 1, 2 or 3.
+    field_bytes: Int

@@ -1,0 +1,538 @@
+// zstddec.nv — the load-bearing interface: a Zstandard decoder that
+// performs nothing.
+//
+// THE SHAPE, AND WHY IT IS THIS ONE
+//
+// `zstd-nv` is a `core` package, so its budget is no effects at all and
+// it may not read a file, a socket or standard input.  A compressed
+// stream is exactly the thing a caller wants to stream.  Those two facts
+// are reconciled by a FEED-AND-DRAIN STATE MACHINE: the host holds the
+// stream, hands this package whatever bytes it has, and gets back the
+// content those bytes produced plus a decoder to hand the next chunk
+// to.  Nothing here reads and nothing here waits.
+//
+//     var d = zstddec.decoder()
+//     let (d2, out) = zstddec.feed(d, chunk)      // as many times as you like
+//     let tail = zstddec.finish(d2)!              // once, at end of stream
+//
+// A chunk may split ANYTHING — a frame header between its descriptor
+// and its window byte, a block header between its second and third
+// byte, a Huffman code, the content checksum — and the decoder carries
+// whatever it could not finish into the next call.  That is the whole
+// contract, and it is why `feed` returns a NEW decoder rather than
+// mutating one: `[mutate]` is a host effect and this package has none.
+//
+// THE WINDOW IS THE CALLER'S BUDGET, AND IT IS THE ONE DECISION THIS
+// PACKAGE WILL NOT MAKE FOR YOU
+//
+// A frame header can ask for a 3.75 GiB window, and a decoder that
+// simply obeyed would be a decoder any file could make exhaust a
+// machine's memory.  So `decoder()` starts at
+// `zstdframe.default_window_limit` — 8 MiB, the size RFC 8878
+// § 3.1.1.1.2 says a decoder should support — and a frame that asks for
+// more is `ZstWindowTooLarge` carrying both numbers, so the caller can
+// raise the limit deliberately and retry rather than discovering the
+// demand as a failed allocation.
+//
+// `with_limit` is the second bound and a different one: it caps the
+// OUTPUT.  A Zstandard frame can declare a content size it does not
+// produce and produce content without declaring a size, so a decoder
+// with no output bound will one day be handed a bomb.  The default is
+// unbounded because a caller decompressing something it wrote itself
+// does not want a ceiling, and the README says so where a reader will
+// see it.
+//
+// WHY `feed` DOES NOT RETURN A `Result`
+//
+// It returns the output the chunk produced and a decoder that may have
+// gone bad, and `error` is what asks.  A corrupt block at byte 40,000
+// does not throw away the 39,999 bytes before it: a caller recovering a
+// damaged archive wants the prefix, and a signature that made the
+// failure the return value would have had to choose between the bytes
+// and the reason.  The failure is sticky — once set it is never
+// cleared, because a Zstandard block's entropy tables are carried from
+// the block before it and a decoder that lost them has no way back.
+//
+// BYTES A `feed` RETURNED ARE NOT YET KNOWN TO BE CORRECT.  The content
+// checksum is in the trailer, so a streaming decoder cannot verify as
+// it goes and must not pretend to.  Only a successful `finish` says the
+// content was what the encoder wrote.  A caller who cannot tolerate
+// that buffers until `finish`, or uses `decompress`, which does.
+//
+// A FILE IS A SEQUENCE OF FRAMES, AND THIS DECODER READS ALL OF THEM.
+// § 3.1 defines a Zstandard file that way, skippable frames included,
+// and a decoder that stopped after the first would refuse ordinary
+// files — a long `.zst` usually has a skippable seek table in front of
+// it.  `frames_done` counts what has been finished, and
+// `last_skippable` is how a caller reads the seek table it just went
+// past.
+
+use zstderror
+use zstdframe
+use zstddict
+
+// A decoder between chunks.
+//
+// Opaque in practice — the fields are here so that the state is
+// reviewable rather than because a caller should read them — and
+// carried by value: `feed` returns the next one and the previous one is
+// finished with.  A decoder that has failed stays failed; `error` is
+// what says so, and every subsequent `feed` produces nothing.
+//
+// The window is the largest thing in it by far, which is why the limit
+// is a decoder-level setting and not a per-frame one.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.total_in(zstddec.decoder())}")     // 0
+// ```
+pub struct ZstDecoder
+    // Where the machine is: in a magic number, in a frame header, in a
+    // block header, in a block's literals or sequences, in the
+    // checksum, in a skippable frame's content, or done.  An `Int`
+    // rather than an enum so the whole decoder stays cheap to copy.
+    state: Int
+    // The window the current frame's matches reach into.  Sized when
+    // the frame header is parsed; a new frame with a bigger demand
+    // gets a new one.
+    window: ZstWindow
+    // The header of the frame being decoded, or absent between frames.
+    frame: ?ZstFrameHeader
+    // How many frames have been finished, skippable ones included.
+    frames: Int
+    // The tag and content of the last skippable frame passed over, or
+    // absent.
+    skipped: ?ZstSkippable
+    // Compressed bytes consumed so far, across every `feed`.  The
+    // origin every `ZstWhere.offset` is measured from.
+    consumed: Int
+    // Content bytes produced so far, across every `feed` and every
+    // frame.
+    produced: Int
+    // The largest window this decoder will build, in bytes.
+    window_limit: Int
+    // The output bound from `with_limit`, or `-1` for unbounded.
+    limit: Int
+    // Whether `with_strict` was asked for: refuse trailing bytes.
+    strict: Bool
+    // The dictionary the caller supplied, or absent.
+    dictionary: ?ZstDict
+    // The sticky failure, or absent.
+    failure: ?ZstFault
+
+// A skippable frame that was passed over.
+//
+// Kept rather than discarded because the format's only extension point
+// is this frame and the things people put in it matter: the seek table
+// that makes a 40 GiB archive randomly addressable is a skippable frame
+// with tag 14, and a decoder that dropped it would make the archive
+// unusable for the purpose it was built for.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.last_skippable(zstddec.decoder())
+//         Some(s) => println("${s.tag}")
+//         None    => println("none yet")                    // this one
+// ```
+pub struct ZstSkippable
+    // The four-bit tag from the magic number's low nibble, `0 ..= 15`.
+    tag: Int
+    // The frame's content, as it was on the wire.  Empty for a frame
+    // whose size field was zero.
+    content: Bytes
+
+// A decoder at the start of a stream.
+//
+// Window limit 8 MiB, no output bound, not strict, no dictionary.  The
+// four `with_` functions below change each of those, and each answers a
+// new decoder so that a caller can build one configuration and reuse it.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.error(zstddec.decoder())
+//         Some(_) => println("already bad")
+//         None    => println("ready")                       // this one
+// ```
+pub fn decoder() -> ZstDecoder
+    todo("zstd-nv.zstddec.decoder")
+
+// Cap the window this decoder will build for a frame.
+//
+// The memory bound, and the one every caller decoding input it did not
+// produce should set.  A frame asking for more is `ZstWindowTooLarge`
+// carrying both numbers — the demand and the budget — so the caller can
+// decide rather than guess.
+//
+// Below `zstdframe.min_window` the decoder fails immediately with
+// `ZstBadParameter`: no frame can be decoded in less than 1 KiB, so a
+// limit under it would refuse everything.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     let d = zstddec.with_window_limit(zstddec.decoder(), 1048576)
+//     println("${zstddec.window_limit_of(d)}")              // 1048576
+// ```
+pub fn with_window_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
+    todo("zstd-nv.zstddec.with_window_limit")
+
+// The window bound in force, in bytes.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.window_limit_of(zstddec.decoder())}")   // 8388608
+// ```
+pub fn window_limit_of(d: ZstDecoder) -> Int
+    todo("zstd-nv.zstddec.window_limit_of")
+
+// Cap how much content this decoder will produce.
+//
+// A Zstandard frame of a few kilobytes can expand to gigabytes, and a
+// decoder with no bound will eventually be handed one that does.  Past
+// the cap the decoder fails with `ZstBadParameter` carrying the bound,
+// and the bytes produced up to it are still the bytes the earlier `feed`
+// calls returned.
+//
+// A negative bound means unbounded, which is the default, and is the
+// right answer for a caller decompressing something it wrote itself.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     let d = zstddec.with_limit(zstddec.decoder(), 1048576)
+//     println("${zstddec.limit_of(d)}")                     // 1048576
+// ```
+pub fn with_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
+    todo("zstd-nv.zstddec.with_limit")
+
+// The output bound in force, or `-1` for unbounded.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.limit_of(zstddec.decoder())}")     // -1
+// ```
+pub fn limit_of(d: ZstDecoder) -> Int
+    todo("zstd-nv.zstddec.limit_of")
+
+// Refuse bytes after the end of the last frame.
+//
+// Off by default, and that default is the interesting decision:
+// § 3.1 defines a Zstandard *file* as one or more frames back to back,
+// so a decoder that refused a second frame would refuse most real
+// input.  A caller decoding one frame from one buffer and wanting to
+// know it consumed all of it turns this on and gets `ZstTrailingBytes`
+// with the offset of the first extra byte.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.total_in(zstddec.with_strict(zstddec.decoder()))}")
+//     // 0
+// ```
+pub fn with_strict(d: ZstDecoder) -> ZstDecoder
+    todo("zstd-nv.zstddec.with_strict")
+
+// Supply the dictionary a frame may name.
+//
+// The decoder does not fetch one — it has no `[fs]` to fetch with — so
+// a caller that knows which dictionary a stream needs hands it over
+// before the first `feed`.  A frame naming a different identifier is
+// `ZstDictionaryMissing`, raised where the dictionary's tables are
+// first needed rather than where the identifier was read: a frame whose
+// blocks are all raw decodes perfectly without it.
+//
+// `zstddict.id_of` is how a caller reads a dictionary file's identifier
+// cheaply, and `frame_header_of` is how it reads a frame's, so the two
+// can be matched up before either is loaded in full.
+//
+// ```novo
+// use zstddec
+// use zstddict
+// use std.bytes
+//
+// fn main() [io]
+//     let dict = zstddict.raw_content(bytes.zeros(64))
+//     let d = zstddec.with_dictionary(zstddec.decoder(), dict)
+//     println("${zstddec.total_out(d)}")                    // 0
+// ```
+pub fn with_dictionary(d: ZstDecoder, dict: ZstDict) -> ZstDecoder
+    todo("zstd-nv.zstddec.with_dictionary")
+
+// Feed the next chunk; get back the decoder to feed the chunk after it,
+// and every content byte those bytes produced.
+//
+// An empty chunk is legal and produces nothing — it is NOT an
+// end-of-stream signal, because a caller reading a socket gets empty
+// reads for reasons that are not the end.  `finish` is the
+// end-of-stream signal.
+//
+// A chunk that completes nothing produces an empty result and a decoder
+// carrying the partial state; a chunk that spans four blocks produces
+// all four blocks' output at once.  There is no relationship between
+// input length and output length and a caller must not assume one.
+//
+// A failure does not discard the output already produced from this
+// chunk: it is returned, the decoder is left failed, and `error` says
+// why and where.
+//
+// ```novo
+// use zstddec
+// use std.bytes
+//
+// fn main() [io]
+//     let (_, out) = zstddec.feed(zstddec.decoder(), bytes.zeros(0))
+//     println("${bytes.len(out)}")                          // 0
+// ```
+pub fn feed(d: ZstDecoder, chunk: Bytes) -> (ZstDecoder, Bytes)
+    todo("zstd-nv.zstddec.feed")
+
+// End of stream: whatever the last frame released, and the verdict.
+//
+// This is where the checks happen.  Up to here a `feed` has been
+// handing back content it has not yet been able to verify — the
+// checksum lives in the trailer — so `finish` compares the running
+// XXH64 against it, compares the produced length against the frame's
+// declared `Frame_Content_Size`, and returns `Err` on
+// `ZstChecksumMismatch` or `ZstContentSizeMismatch`.
+//
+// `Err` also for a failure a `feed` recorded earlier, and for the one
+// only the end can find: a stream that stopped mid-frame, which is
+// `ZstTruncatedFrame`.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.finish(zstddec.decoder())
+//         Ok(_)  => println("complete")                     // this one
+//         Err(_) => println("truncated")
+// ```
+pub fn finish(d: ZstDecoder) -> Result<Bytes, ZstFault>
+    todo("zstd-nv.zstddec.finish")
+
+// The sticky failure this decoder is carrying, or `None`.
+//
+// Once set it is never cleared.  A compressed block's entropy tables
+// may be inherited from the block before it, so a decoder that lost one
+// block has lost the tables every later block in the frame might
+// reference, and one that tried to resynchronise would be inventing
+// content.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.error(zstddec.decoder())
+//         Some(_) => println("failed")
+//         None    => println("fine")                        // this one
+// ```
+pub fn error(d: ZstDecoder) -> ?ZstFault
+    todo("zstd-nv.zstddec.error")
+
+// Whether the decoder is between frames, with nothing half-read.
+//
+// True at the start and after each frame's trailer, which is how a
+// caller reading a concatenated file knows the bytes it has are a whole
+// number of frames.  A failed decoder is not done — it is failed, and
+// `error` is the question to ask.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.is_done(zstddec.decoder())}")      // true
+// ```
+pub fn is_done(d: ZstDecoder) -> Bool
+    todo("zstd-nv.zstddec.is_done")
+
+// Compressed bytes consumed so far, across every `feed`.
+//
+// The origin every fault's offset is measured from, and what a caller
+// decoding a concatenated file uses to find where the next frame
+// starts.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.total_in(zstddec.decoder())}")     // 0
+// ```
+pub fn total_in(d: ZstDecoder) -> Int
+    todo("zstd-nv.zstddec.total_in")
+
+// Content bytes produced so far, across every `feed`.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.total_out(zstddec.decoder())}")    // 0
+// ```
+pub fn total_out(d: ZstDecoder) -> Int
+    todo("zstd-nv.zstddec.total_out")
+
+// How many frames have been finished, skippable ones included.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     println("${zstddec.frames_done(zstddec.decoder())}")  // 0
+// ```
+pub fn frames_done(d: ZstDecoder) -> Int
+    todo("zstd-nv.zstddec.frames_done")
+
+// The header of the frame being decoded, or `None` between frames.
+//
+// `None` before enough bytes have arrived to complete it.  Worth
+// reading for `content_size`, which lets a caller preallocate, and for
+// `dictionary_id`, which tells it which dictionary this frame wanted.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.frame_header(zstddec.decoder())
+//         Some(_) => println("have it")
+//         None    => println("not yet")                     // this one
+// ```
+pub fn frame_header(d: ZstDecoder) -> ?ZstFrameHeader
+    todo("zstd-nv.zstddec.frame_header")
+
+// The last skippable frame this decoder passed over, or `None`.
+//
+// How a caller reads a seek table: feed the first bytes of the file,
+// and the skippable frame in front of the content arrives here rather
+// than being discarded.  Replaced by each new skippable frame, because
+// keeping every one would make a decoder's memory a function of its
+// input.
+//
+// ```novo
+// use zstddec
+//
+// fn main() [io]
+//     match zstddec.last_skippable(zstddec.decoder())
+//         Some(s) => println("${s.tag}")
+//         None    => println("none yet")                    // this one
+// ```
+pub fn last_skippable(d: ZstDecoder) -> ?ZstSkippable
+    todo("zstd-nv.zstddec.last_skippable")
+
+// Decompress a whole buffer, checks and all.
+//
+// `decoder` + one `feed` + `finish`, for the caller who has the bytes
+// and wants the bytes.  Unlike the streaming form it returns nothing
+// until the trailer has verified, so its `Ok` means the content is
+// known good — which is what most callers want and why this is the
+// function the README leads with.
+//
+// The 8 MiB window limit applies: a caller decoding a frame that wants
+// more builds a decoder with `with_window_limit` and streams it.
+//
+// ```novo
+// use zstddec
+// use std.bytes
+//
+// fn main() [io]
+//     match zstddec.decompress(bytes.zeros(0))
+//         Ok(_)  => println("decoded")                      // this one
+//         Err(_) => println("not a Zstandard frame")
+// ```
+pub fn decompress(data: Bytes) -> Result<Bytes, ZstFault>
+    todo("zstd-nv.zstddec.decompress")
+
+// The content size a buffer's first frame declares, without decoding
+// it.
+//
+// `-1` when the frame declares none, which is legal and common: a
+// single-pass encoder writing to a pipe does not know the size when it
+// writes the header.  A caller preallocating has to handle both, which
+// is why this answers a number rather than pretending.
+//
+// `Err` only for bytes that are not a frame at all.
+//
+// ```novo
+// use zstddec
+// use std.bytes
+//
+// fn main() [io]
+//     match zstddec.declared_size(bytes.zeros(8))
+//         Ok(n)  => println("${n}")
+//         Err(_) => println("not a frame")                  // this one
+// ```
+pub fn declared_size(data: Bytes) -> Result<Int, ZstFault>
+    todo("zstd-nv.zstddec.declared_size")
+
+// Parse a buffer's first frame header, without decoding anything.
+//
+// What a caller inspecting an archive reads: the window it will need,
+// the dictionary it wants, whether it has a checksum.  Skips nothing —
+// a buffer that begins with a skippable frame answers that frame's
+// absence of a header as `ZstBadMagic`, because a skippable frame has
+// no frame header and pretending otherwise would invent fields.
+//
+// ```novo
+// use zstddec
+// use std.bytes
+//
+// fn main() [io]
+//     match zstddec.frame_header_of(bytes.zeros(8))
+//         Ok(_)  => println("a frame")
+//         Err(_) => println("not one")                      // this one
+// ```
+pub fn frame_header_of(data: Bytes) -> Result<ZstFrameHeader, ZstFault>
+    todo("zstd-nv.zstddec.frame_header_of")
+
+// Decompress a whole stream, and be charged exactly what the stream
+// costs.
+//
+// THE SECOND LOAD-BEARING SIGNATURE OF THIS PACKAGE.  `S: Read[e]`
+// binds the effect parameter of the standard library's `Read` trait and
+// the clause is `[e]`, so the row means "whatever the impl behind `S`
+// supplies" — the call site substitutes it, a `File` charges its caller
+// `[io]`, an in-memory buffer charges nothing, and this package remains
+// `core` because it has not named an effect of its own (SPEC § 5.6, and
+// novo-lang's publishing guide under Design).
+//
+// It is the same machine as `feed` and `finish` with the pump written
+// once, here, instead of once per caller.  Use `feed` when the bytes
+// arrive from somewhere this does not fit — a chunked HTTP body, a ZIP
+// entry inside a larger file, a frame at a time from a socket — and use
+// this otherwise.
+//
+// A stream failure comes back as `ZstSourceFailed` carrying the host's
+// own `IoError`, so a caller can still tell a timeout from a truncated
+// file.
+//
+// ```novo
+// use zstddec
+// use zstderror
+//
+// fn read_zst(path: Str) -> Result<Bytes, ZstFault> [io, fs]
+//     match File.open_read(path)
+//         None    => Err(zstderror.fault(ZstSourceFailed(IoNotFound),
+//                                        zstderror.here(0, -1, -1)))
+//         Some(f) =>
+//             let h: File = f
+//             zstddec.read_all(h)
+//
+// fn main() [io, fs]
+//     match read_zst("data.zst")
+//         Ok(b)  => println("${bytes.len(b)} byte(s)")
+//         Err(e) => println(e.message())
+// ```
+pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, ZstFault> [e]
+    todo("zstd-nv.zstddec.read_all")

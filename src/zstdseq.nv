@@ -1,0 +1,456 @@
+// zstdseq.nv — a sequence, and the window it is executed against.
+//
+// A SEQUENCE IS THREE NUMBERS: take this many literals, then copy this
+// many bytes from this far back.  That is the whole of LZ77 and it is
+// the whole of what a Zstandard block's second section says.  A block
+// is a run of them followed by whatever literals are left over, and
+// executing them in order against a window produces the block's output.
+//
+// THE WINDOW IS THE CALLER'S, AND ITS SIZE IS THE FRAME'S DEMAND.  A
+// back-reference may reach `window_size` bytes into the past, so the
+// decoder needs that much history and there is no decoding with less.
+// The frame header says how much (`zstdframe.window_size_of`), the
+// caller decides whether to pay it, and `window` is where the caller
+// hands the memory over.  A decoder that sized its own window would be
+// a decoder a frame could make allocate 3.75 GiB, which is why the
+// number crosses the interface before anything is allocated.
+//
+// THREE REPEATED OFFSETS, AND THE RULE THAT SURPRISES EVERYBODY.
+// § 3.1.1.3.2.1.2 lets a sequence say "the same distance as one of the
+// last three" instead of spelling a number out, which is most of why
+// Zstandard beats DEFLATE on structured data.  The surprising part is
+// that the meaning of offset codes 1, 2 and 3 CHANGES when the
+// sequence's literal length is zero: code 1 then means the second most
+// recent rather than the most recent, and code 3 means "the most recent
+// minus one".  A decoder that misses that produces plausible output
+// that diverges from the reference after the first such sequence, which
+// is the single hardest bug to find in this format — so the rule is one
+// function, `resolve_offset`, and it takes the literal length.
+//
+// A MATCH MAY OVERLAP ITS OWN SOURCE.  An offset of 1 with a match
+// length of 100 is a byte repeated a hundred times, and the copy has to
+// be byte by byte forwards rather than a block move.  `execute` is
+// specified to do that, and a caller writing its own loop against these
+// numbers has to as well.
+//
+// THE BASELINES ARE TABLES IN THE FORMAT, NOT ARITHMETIC.  Literal
+// length code 20 means 4,096 plus 10 extra bits; match length code 40
+// means 259 plus 8.  There is no formula — the tables in § 3.1.1.3.2.1.1
+// were chosen, not derived — so they are functions here and a reader
+// checking one against the specification is comparing a number with a
+// number.
+
+use zstdfse
+
+// One sequence: literals, then a match.
+//
+// The three numbers are already resolved — `offset` is a distance in
+// bytes and not a code, and the repeated-offset rule has been applied.
+// A caller printing a block's sequences to compare against
+// `zstd --list` is reading exactly these.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     let s = zstdseq.sequence(4, 9, 128)
+//     println("${s.match_length}")                          // 9
+// ```
+pub struct ZstSequence
+    // How many literal bytes to emit before the match, from the
+    // literals section.  May be zero, and a zero here is what changes
+    // the meaning of the repeated-offset codes.
+    literals_length: Int
+    // How many bytes to copy.  At least `min_match`, which is 3.
+    match_length: Int
+    // How far back to copy them from, in bytes, at least 1.  Already
+    // resolved from the offset code and the repeat history.
+    offset: Int
+
+// A sequence from its three resolved numbers.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.sequence(0, 3, 1).offset}")        // 1
+// ```
+pub fn sequence(literals_length: Int, match_length: Int, offset: Int) -> ZstSequence
+    todo("zstd-nv.zstdseq.sequence")
+
+// The shortest match the format allows: 3 bytes.
+//
+// Below it a match costs more to encode than the literals it replaces,
+// which is why match length code 0 means 3 and not 0.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.min_match()}")                     // 3
+// ```
+pub fn min_match() -> Int
+    todo("zstd-nv.zstdseq.min_match")
+
+// What literal-length code `code` means, before its extra bits.
+//
+// § 3.1.1.3.2.1.1's table: codes 0 to 15 are their own value, 16 to 23
+// step by two and then by four and eight, and from code 25 up each
+// baseline is a power of two.  Answers `-1` for a code above 35.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.literal_length_baseline(20)}")     // 24
+// ```
+pub fn literal_length_baseline(code: Int) -> Int
+    todo("zstd-nv.zstdseq.literal_length_baseline")
+
+// How many extra bits a literal-length code reads.
+//
+// Zero for codes 0 to 15; then 1, 1, 1, 1, 2, 2, 3, 3, 4; and from code
+// 25 up, the code number minus 19.  Answers `-1` for a code above 35.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.literal_length_extra_bits(20)}")   // 2
+// ```
+pub fn literal_length_extra_bits(code: Int) -> Int
+    todo("zstd-nv.zstdseq.literal_length_extra_bits")
+
+// What match-length code `code` means, before its extra bits.
+//
+// Codes 0 to 31 are `code + 3`, which is where the three-byte minimum
+// comes from.  Answers `-1` for a code above 52.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.match_length_baseline(0)}")        // 3
+// ```
+pub fn match_length_baseline(code: Int) -> Int
+    todo("zstd-nv.zstdseq.match_length_baseline")
+
+// How many extra bits a match-length code reads.
+//
+// Zero up to code 31; then 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7 for codes
+// 32 to 43; and from code 44 up, the code number minus 36.  Answers `-1`
+// for a code above 52.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.match_length_extra_bits(0)}")      // 0
+// ```
+pub fn match_length_extra_bits(code: Int) -> Int
+    todo("zstd-nv.zstdseq.match_length_extra_bits")
+
+// How many extra bits an offset code reads: the code itself.
+//
+// The one place in this format where the table IS the arithmetic.
+// `Offset_Value` is `(1 << code) + extra`, which makes code 0 the value
+// 1 and code 30 a value up to 2^31 - 1.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.offset_extra_bits(5)}")            // 5
+// ```
+pub fn offset_extra_bits(code: Int) -> Int
+    todo("zstd-nv.zstdseq.offset_extra_bits")
+
+// The three distances a sequence may reuse instead of spelling one
+// out.
+//
+// Reset at the start of every frame to 1, 4 and 8 — not to zero,
+// because a first sequence may legally use a repeated offset and there
+// has to be something there for it to mean.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.start_history().first}")           // 1
+// ```
+pub struct ZstOffsetHistory
+    // The most recently used distance.
+    first: Int
+    // The one before that.
+    second: Int
+    // The one before that.
+    third: Int
+
+// The history a frame starts with: 1, 4, 8.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.start_history().third}")           // 8
+// ```
+pub fn start_history() -> ZstOffsetHistory
+    todo("zstd-nv.zstdseq.start_history")
+
+// **Resolve an offset value against the repeat history.**
+//
+// § 3.1.1.3.2.1.2's rule, in the one place it can be got right once.
+// `offset_value` is `(1 << code) + extra`, straight out of the
+// bitstream; `literals_length` is this sequence's, and it is what
+// changes the meaning of values 1, 2 and 3:
+//
+// - value above 3: a real distance, `value - 3`, and it becomes the
+//   most recent.
+// - value 1, 2 or 3 with literals: the first, second or third most
+//   recent distance, moved to the front.
+// - value 1, 2 or 3 with NO literals: shifted one along — 1 means the
+//   second most recent, 2 the third, and 3 means the most recent minus
+//   one.
+//
+// `ZstZeroOffset` when the rule resolves to zero, which a stream
+// reaches by asking for "most recent minus one" when the most recent is
+// 1.  § 3.1.1.3.2.1.2 forbids it and a decoder that allowed it would
+// copy from where it is writing.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     match zstdseq.resolve_offset(zstdseq.start_history(), 7, 2)
+//         Ok(r)  => println("${r.offset}")                  // 4
+//         Err(_) => println("zero offset")
+// ```
+pub fn resolve_offset(h: ZstOffsetHistory, offset_value: Int,
+                      literals_length: Int) -> Result<ZstOffsetResolved, ZstFault>
+    todo("zstd-nv.zstdseq.resolve_offset")
+
+// A resolved offset and the history after it.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     match zstdseq.resolve_offset(zstdseq.start_history(), 7, 2)
+//         Ok(r)  => println("${r.history.first}")           // 4
+//         Err(_) => println("zero offset")
+// ```
+pub struct ZstOffsetResolved
+    // The distance in bytes, at least 1.
+    offset: Int
+    // The history to resolve the next sequence against.
+    history: ZstOffsetHistory
+
+// The sliding window a match copies out of: the caller's memory.
+//
+// `bytes` is `size` bytes long from the moment it is made, because a
+// window that grew would be a window a frame could make grow, and the
+// frame header already said how big it needs to be.  `at` is where the
+// next produced byte goes and wraps; `produced` is the total, which is
+// what bounds how far back a match may legally reach before the window
+// has filled once.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.window(65536).produced}")          // 0
+// ```
+pub struct ZstWindow
+    // The ring, `size` bytes.
+    data: Bytes
+    // How many bytes it holds.
+    size: Int
+    // Where the next byte goes, `0 ..= size - 1`.
+    at: Int
+    // Every byte produced since the window was made, across blocks and
+    // frames.  A match may reach back at most the smaller of this and
+    // `size`.
+    produced: Int
+
+// A window of `size` bytes, empty.
+//
+// The caller's allocation, made here so that the invariants are this
+// package's.  `size` below `zstdframe.min_window` is
+// `ZstBadParameter` — a window smaller than the format's own minimum
+// cannot decode any frame.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.window(65536).size}")              // 65536
+// ```
+pub fn window(size: Int) -> ZstWindow
+    todo("zstd-nv.zstdseq.window")
+
+// A window of `size` bytes primed with a prefix.
+//
+// How a dictionary gets into a decode: § 5's dictionary content is
+// simply the bytes immediately "before" the frame, so a decoder with a
+// dictionary starts with a window that already holds it and a
+// `produced` count that includes it.  Also how a caller decoding the
+// second frame of a `--rsyncable` stream continues from the first.
+//
+// A prefix longer than the window keeps the last `size` bytes, which is
+// what the reference implementation does and what makes the two agree
+// on a dictionary larger than the window.
+//
+// ```novo
+// use zstdseq
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstdseq.window_of(bytes.zeros(8), 65536).produced}")   // 8
+// ```
+pub fn window_of(prefix: Bytes, size: Int) -> ZstWindow
+    todo("zstd-nv.zstdseq.window_of")
+
+// How far back a match may legally reach right now.
+//
+// The smaller of `size` and `produced`.  The number
+// `ZstOffsetTooLarge` reports as `available`, and the number a caller
+// validating a sequence list without executing it compares against.
+//
+// ```novo
+// use zstdseq
+//
+// fn main() [io]
+//     println("${zstdseq.reach(zstdseq.window(65536))}")    // 0
+// ```
+pub fn reach(w: ZstWindow) -> Int
+    todo("zstd-nv.zstdseq.reach")
+
+// The last `n` bytes the window produced.
+//
+// What a caller needs to carry a window across a frame boundary, and
+// what a test comparing against the reference implementation's output
+// reads.  `n` above `reach` answers everything there is.
+//
+// ```novo
+// use zstdseq
+// use std.bytes
+//
+// fn main() [io]
+//     println("${bytes.len(zstdseq.tail(zstdseq.window(1024), 4))}")   // 0
+// ```
+pub fn tail(w: ZstWindow, n: Int) -> Bytes
+    todo("zstd-nv.zstdseq.tail")
+
+// **Execute one sequence against the window.**
+//
+// Emits `literals_length` bytes from `literals` starting at `from`,
+// then copies `match_length` bytes from `offset` back — byte by byte
+// forwards, so that an offset smaller than the length repeats, which is
+// how a run of a thousand identical bytes is three numbers.
+//
+// `ZstOffsetTooLarge` when the offset reaches past `reach`;
+// `ZstLiteralsNotConsumed` when `literals` has fewer than
+// `literals_length` bytes left from `from`.
+//
+// ```novo
+// use zstdseq
+// use std.bytes
+//
+// fn main() [io]
+//     let w = zstdseq.window(1024)
+//     match zstdseq.execute(w, zstdseq.sequence(0, 3, 1), bytes.zeros(0), 0)
+//         Ok(_)  => println("copied")
+//         Err(_) => println("offset past the window")       // this one
+// ```
+pub fn execute(w: ZstWindow, s: ZstSequence, literals: Bytes,
+               from: Int) -> Result<ZstExecuted, ZstFault>
+    todo("zstd-nv.zstdseq.execute")
+
+// The window after a sequence, what it emitted, and how far into the
+// literals it got.
+//
+// ```novo
+// use zstdseq
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdseq.emit_literals(zstdseq.window(1024), bytes.zeros(0), 0, 0)
+//         Ok(e)  => println("${e.literals_at}")             // 0
+//         Err(_) => println("not enough literals")
+// ```
+pub struct ZstExecuted
+    // The window to execute the next sequence against.
+    window: ZstWindow
+    // The bytes this step produced, in order.
+    out: Bytes
+    // Where in the literals buffer the next sequence starts.
+    literals_at: Int
+
+// Emit literals with no match after them.
+//
+// What closes a block: § 3.1.1.3.2 says any literals the sequences did
+// not consume are appended as they are.  A block with no sequences at
+// all is this call and nothing else, which is how an incompressible
+// block inside a compressed frame is represented.
+//
+// `ZstLiteralsNotConsumed` when `n` exceeds what is left.
+//
+// ```novo
+// use zstdseq
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdseq.emit_literals(zstdseq.window(1024), bytes.zeros(4), 0, 4)
+//         Ok(e)  => println("${bytes.len(e.out)}")          // 4
+//         Err(_) => println("not enough literals")
+// ```
+pub fn emit_literals(w: ZstWindow, literals: Bytes, from: Int,
+                     n: Int) -> Result<ZstExecuted, ZstFault>
+    todo("zstd-nv.zstdseq.emit_literals")
+
+// Decode a block's whole sequences section.
+//
+// Takes the tables in force, the block's bytes, the offset of the
+// sequences section and how many bytes it occupies, and answers the
+// sequences with every offset already resolved — which is why the
+// history goes in and comes back out.
+//
+// THE BITS ARE READ BACKWARD, from the last byte of the section down
+// past a sentinel one-bit, and the three streams are interleaved: the
+// states are initialised literal-length first, then offset, then match
+// length; the extra bits are read offset first, then match length, then
+// literal length; and the states advance in the first order again.
+// Four different orders over the same bits is what makes this section
+// worth one function rather than a set of primitives, and it is why
+// bitstream-nv's reader does not appear in this signature — its two bit
+// orders are both forward.
+//
+// ```novo
+// use zstdseq
+// use zstdfse
+// use std.bytes
+//
+// fn main() [io]
+//     let t = zstdfse.start_tables()
+//     match zstdseq.decode_sequences(t, zstdseq.start_history(), bytes.zeros(0), 0, 0, 0)
+//         Ok(d)  => println("${d.history.first}")           // 1
+//         Err(_) => println("bad sequences")
+// ```
+pub fn decode_sequences(tables: ZstSeqTables, history: ZstOffsetHistory, src: Bytes, at: Int,
+                        len: Int, count: Int) -> Result<ZstSequences, ZstFault>
+    todo("zstd-nv.zstdseq.decode_sequences")
+
+// A block's sequences, and the state to decode the next block with.
+//
+// ```novo
+// use zstdseq
+// use std.list
+//
+// fn main() [io]
+//     println("${zstdseq.start_history().second}")          // 4
+// ```
+pub struct ZstSequences
+    // The sequences, in the order they are executed.
+    items: [ZstSequence]
+    // The repeat-offset history after the last of them.
+    history: ZstOffsetHistory

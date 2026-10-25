@@ -1,0 +1,355 @@
+// zstdlit.nv — the literals section: the bytes a block contributes
+// directly, before any match copies them from the window.
+//
+// A COMPRESSED BLOCK IS TWO SECTIONS and the literals are the first.
+// Everything the block adds that is not a copy of something earlier is
+// here, packed together and entropy-coded on its own, and the sequences
+// section then says how to interleave runs of it with matches.  Keeping
+// the literals together is what lets one Huffman table serve the whole
+// block; it is also why a decoder must decode all of them before it can
+// emit the first byte of output.
+//
+// FOUR MODES, AND TWO OF THEM ARE BACK-REFERENCES.  § 3.1.1.3.1.1's
+// `Literals_Block_Type` is raw (the bytes are the literals), RLE (one
+// byte, repeated), compressed (a Huffman tree description followed by
+// the coded bytes) or treeless (the coded bytes, using the tree the
+// PREVIOUS block described).  Treeless is why a Huffman table is
+// decoder state and not block state, and why a Zstandard frame cannot
+// be decoded starting from the middle.
+//
+// THE HEADER IS ONE TO FIVE BYTES and its length depends on its own
+// first two bits plus one or two more.  `header_length` reads that from
+// the first byte alone, which is what a feed-and-drain decoder needs
+// before it knows how many bytes to wait for.
+//
+// UP TO FOUR STREAMS, WITH A JUMP TABLE.  A compressed literals section
+// may be coded as one backward bitstream or as four, and four is the
+// common case because they decode independently and a processor can run
+// them in parallel.  The three two-byte sizes in front of them are the
+// `Jump_Table`, and the fourth stream's size is what is left — which
+// means a corrupt jump table produces a fourth stream of negative
+// length, and that is a fault rather than a wrap.
+//
+// THE CODED STREAMS ARE READ BACKWARD.  Like the sequence streams, and
+// for the same reason: the encoder wrote them back to front so the
+// decoder can find the first symbol without knowing the total length.
+// bitstream-nv has no backward order yet, so `decode` takes the bytes
+// and answers the literals, and no bit reader appears in this module's
+// signatures.  The README says what changes when that order lands.
+
+// Where a block's literals come from.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.kind_name(ZstRawLiterals)}")       // raw
+// ```
+pub enum ZstLiteralsKind
+    // Type 0: the section's bytes are the literals, uncompressed.
+    ZstRawLiterals
+    // Type 1: one byte follows, and the literals are that byte
+    // repeated `regenerated_size` times.
+    ZstRleLiterals
+    // Type 2: a Huffman tree description, then one or four coded
+    // streams.  The tree becomes the decoder's current one.
+    ZstCompressedLiterals
+    // Type 3: the coded streams with no tree description — the tree is
+    // whatever the last `ZstCompressedLiterals` block in this frame
+    // described.  `ZstNoPreviousHuffmanTable` when there was none.
+    ZstTreelessLiterals
+
+// The kind's name, for a message.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.kind_name(ZstTreelessLiterals)}")  // treeless
+// ```
+pub fn kind_name(k: ZstLiteralsKind) -> Str
+    todo("zstd-nv.zstdlit.kind_name")
+
+// A parsed literals section header.
+//
+// The two sizes are the whole point of it: `regenerated_size` is how
+// many literal bytes the section produces and `compressed_size` how
+// many bytes it occupies.  For a raw section the two are equal; for an
+// RLE section `compressed_size` is 1.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.empty_header().stream_count}")     // 1
+// ```
+pub struct ZstLiteralsHeader
+    // Which of the four modes.
+    kind: ZstLiteralsKind
+    // How many literal bytes the section produces, `0 ..= 131072`.
+    regenerated_size: Int
+    // How many bytes the coded payload occupies, header excluded.
+    compressed_size: Int
+    // 1 or 4.  Always 1 for raw and RLE; for the two coded modes the
+    // `Size_Format` bits say which, and four is the common case.
+    stream_count: Int
+    // How many bytes this header occupied: `1 ..= 5`.
+    header_bytes: Int
+
+// A header with every field at zero and one stream.
+//
+// The identity a test compares against; not a header any real section
+// produces.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.empty_header().regenerated_size}") // 0
+// ```
+pub fn empty_header() -> ZstLiteralsHeader
+    todo("zstd-nv.zstdlit.empty_header")
+
+// How many bytes the header occupies, from its first byte alone.
+//
+// The `Literals_Block_Type` and `Size_Format` bits are all in the first
+// byte, and between them they fix the header's length — which is what a
+// streaming decoder needs before it can wait for the rest.  `1 ..= 5`.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.header_length(0)}")                // 1
+// ```
+pub fn header_length(first_byte: Int) -> Int
+    todo("zstd-nv.zstdlit.header_length")
+
+// Parse a literals section header out of bytes that contain a whole
+// one.
+//
+// `ZstBadLiteralsHeader` for a section that claims more literals than a
+// block may hold, and `ZstTruncatedFrame` for a buffer that stops
+// inside the header.
+//
+// ```novo
+// use zstdlit
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdlit.parse_header(bytes.zeros(1), 0)
+//         Ok(h)  => println("${h.stream_count}")            // 1
+//         Err(_) => println("truncated")
+// ```
+pub fn parse_header(src: Bytes, at: Int) -> Result<ZstLiteralsHeader, ZstFault>
+    todo("zstd-nv.zstdlit.parse_header")
+
+// The most literals one block may produce: 128 KiB.
+//
+// The same ceiling as `zstdframe.max_block_size`, and for the same
+// reason — a block's output is bounded so that a decoder's buffers are.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.max_literals()}")                  // 131072
+// ```
+pub fn max_literals() -> Int
+    todo("zstd-nv.zstdlit.max_literals")
+
+// The longest Huffman code the literals alphabet permits: 11 bits.
+//
+// § 4.2.1's limit, which bounds the decoding table at 2,048 entries and
+// so bounds a decoder's memory.  A weight that would need a longer code
+// is `ZstBadHuffmanTable`.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.max_code_length()}")               // 11
+// ```
+pub fn max_code_length() -> Int
+    todo("zstd-nv.zstdlit.max_code_length")
+
+// The bytes a four-stream section spends on its jump table: 6.
+//
+// Three two-byte little-endian sizes, for the first three streams; the
+// fourth's size is the remainder.  A section with one stream has none.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.jump_table_bytes()}")              // 6
+// ```
+pub fn jump_table_bytes() -> Int
+    todo("zstd-nv.zstdlit.jump_table_bytes")
+
+// The weights a Huffman tree description carries, one per symbol.
+//
+// A WEIGHT IS NOT A CODE LENGTH, and that is the thing to know about
+// this representation.  § 4.2.1 stores `weight = max_length + 1 -
+// length` for a symbol that occurs and 0 for one that does not, so a
+// frequent symbol has a LARGE weight and a short code.  The conversion
+// back needs the maximum, which is derived from the weights themselves
+// — their powers of two sum to a power of two, and the last symbol's
+// weight is whatever completes it rather than being stored.
+//
+// ```novo
+// use zstdlit
+// use std.list
+//
+// fn main() [io]
+//     let w = zstdlit.weights_of([1, 1])
+//     println("${list.len(w.weights)}")                     // 2
+// ```
+pub struct ZstHufWeights
+    // One weight per symbol, index 0 first.  `0 ..= 11`.
+    weights: [Int]
+    // The maximum code length these weights imply, which is also the
+    // table log of the decoding table they build.
+    max_length: Int
+
+// Weights from a list, with the maximum derived.
+//
+// For a caller building a description by hand — a test against
+// § 4.2.1's worked example, or a dictionary supplying its table as
+// weights rather than as a description.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${zstdlit.weights_of([2, 2, 2, 1, 1]).max_length}")   // 3
+// ```
+pub fn weights_of(weights: [Int]) -> ZstHufWeights
+    todo("zstd-nv.zstdlit.weights_of")
+
+// Read a Huffman tree description.
+//
+// § 4.2.1's two encodings behind one header byte: below 128 the byte is
+// the size of an FSE-compressed weight stream, at 128 or above the
+// weights are four bits each and there are `byte - 127` of them.  The
+// direct form is what a tiny block uses; the compressed form is
+// everything else.
+//
+// Answers the weights and how many bytes the description occupied,
+// because the coded streams start immediately after it and the
+// description does not otherwise say where it ends.
+//
+// ```novo
+// use zstdlit
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdlit.read_tree(bytes.zeros(2), 0)
+//         Ok(t)  => println("${t.description_bytes}")
+//         Err(_) => println("not a tree")                   // this one
+// ```
+pub fn read_tree(src: Bytes, at: Int) -> Result<ZstHufRead, ZstFault>
+    todo("zstd-nv.zstdlit.read_tree")
+
+// A tree description that was read.
+//
+// ```novo
+// use zstdlit
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdlit.read_tree(bytes.zeros(2), 0)
+//         Ok(t)  => println("${t.weights.max_length}")
+//         Err(_) => println("not a tree")                   // this one
+// ```
+pub struct ZstHufRead
+    // The weights the description carried.
+    weights: ZstHufWeights
+    // How many bytes it occupied, its header byte included.
+    description_bytes: Int
+
+// A Huffman decoding table: the walk, flattened.
+//
+// One entry per possible `table_log`-bit prefix, so decoding a symbol
+// is one array read of the next 11 bits and then a rewind of however
+// many bits the symbol did not use.  That costs 2,048 entries and buys
+// a branch-free inner loop, which is the trade every Huffman decoder in
+// this format makes.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     match zstdlit.build_tree(zstdlit.weights_of([1, 1]))
+//         Ok(t)  => println("${t.table_log}")               // 1
+//         Err(_) => println("incomplete")
+// ```
+pub struct ZstHufTable
+    // The number of bits one lookup consumes, `1 ..= 11`.
+    table_log: Int
+    // The symbol each prefix names.  Length `1 << table_log`.
+    symbols: [Int]
+    // How many of the looked-up bits each prefix actually used, so the
+    // decoder can give the rest back.
+    lengths: [Int]
+
+// Build a decoding table from weights.
+//
+// `ZstBadHuffmanTable` carrying the first symbol that could not be
+// placed, which is what separates an over-subscribed description from a
+// truncated one when reading the bytes by hand.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     match zstdlit.build_tree(zstdlit.weights_of([1]))
+//         Ok(_)  => println("built")
+//         Err(_) => println("incomplete")                   // this one
+// ```
+pub fn build_tree(w: ZstHufWeights) -> Result<ZstHufTable, ZstFault>
+    todo("zstd-nv.zstdlit.build_tree")
+
+// What a literals section decoded to, and the tree to carry forward.
+//
+// ```novo
+// use zstdlit
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdlit.decode(zstdlit.empty_header(), bytes.zeros(0), 0, None)
+//         Ok(l)  => println("${bytes.len(l.data)}")         // 0
+//         Err(_) => println("bad section")
+// ```
+pub struct ZstLiterals
+    // The literal bytes, `regenerated_size` of them.
+    data: Bytes
+    // The Huffman tree now in force for this frame, or `None` when no
+    // block has described one yet.  A `ZstTreelessLiterals` section
+    // answers the tree it was given, unchanged.
+    table: ?ZstHufTable
+
+// Decode a whole literals section.
+//
+// Takes the parsed header, the block's bytes, the offset of the
+// section's payload, and the tree the frame is carrying — which is
+// `None` at the start of a frame and is what a `ZstTreelessLiterals`
+// section needs.
+//
+// `ZstNoPreviousHuffmanTable` for a treeless section with nothing to
+// reach back to; `ZstBadHuffmanTable` for a description that does not
+// build; `ZstBadLiteralsHeader` for streams whose sizes do not add up
+// to the declared payload.
+//
+// ```novo
+// use zstdlit
+// use std.bytes
+//
+// fn main() [io]
+//     match zstdlit.decode(zstdlit.empty_header(), bytes.zeros(0), 0, None)
+//         Ok(_)  => println("decoded")
+//         Err(_) => println("bad section")
+// ```
+pub fn decode(h: ZstLiteralsHeader, src: Bytes, at: Int,
+              carried: ?ZstHufTable) -> Result<ZstLiterals, ZstFault>
+    todo("zstd-nv.zstdlit.decode")
