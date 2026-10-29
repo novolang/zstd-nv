@@ -42,6 +42,7 @@
 
 use zstdfse
 use zstderror
+use zstdrev
 
 // One sequence: literals, then a match.
 //
@@ -77,7 +78,7 @@ pub struct ZstSequence
 //     println("${zstdseq.sequence(0, 3, 1).offset}")        // 1
 // ```
 pub fn sequence(literals_length: Int, match_length: Int, offset: Int) -> ZstSequence
-    todo("zstd-nv.zstdseq.sequence")
+    ZstSequence { literals_length: literals_length, match_length: match_length, offset: offset }
 
 // The shortest match the format allows: 3 bytes.
 //
@@ -91,7 +92,7 @@ pub fn sequence(literals_length: Int, match_length: Int, offset: Int) -> ZstSequ
 //     println("${zstdseq.min_match()}")                     // 3
 // ```
 pub fn min_match() -> Int
-    todo("zstd-nv.zstdseq.min_match")
+    3
 
 // What literal-length code `code` means, before its extra bits.
 //
@@ -106,7 +107,12 @@ pub fn min_match() -> Int
 //     println("${zstdseq.literal_length_baseline(20)}")     // 24
 // ```
 pub fn literal_length_baseline(code: Int) -> Int
-    todo("zstd-nv.zstdseq.literal_length_baseline")
+    if code < 0 or code > 35
+        return -1
+    if code < 16
+        return code
+    [16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
+     8192, 16384, 32768, 65536][code - 16]
 
 // How many extra bits a literal-length code reads.
 //
@@ -120,7 +126,19 @@ pub fn literal_length_baseline(code: Int) -> Int
 //     println("${zstdseq.literal_length_extra_bits(20)}")   // 2
 // ```
 pub fn literal_length_extra_bits(code: Int) -> Int
-    todo("zstd-nv.zstdseq.literal_length_extra_bits")
+    if code < 0 or code > 35
+        return -1
+    if code < 16
+        return 0
+    if code < 20
+        return 1
+    if code < 22
+        return 2
+    if code < 24
+        return 3
+    if code == 24
+        return 4
+    code - 19
 
 // What match-length code `code` means, before its extra bits.
 //
@@ -134,7 +152,12 @@ pub fn literal_length_extra_bits(code: Int) -> Int
 //     println("${zstdseq.match_length_baseline(0)}")        // 3
 // ```
 pub fn match_length_baseline(code: Int) -> Int
-    todo("zstd-nv.zstdseq.match_length_baseline")
+    if code < 0 or code > 52
+        return -1
+    if code < 32
+        return code + 3
+    [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099,
+     8195, 16387, 32771, 65539][code - 32]
 
 // How many extra bits a match-length code reads.
 //
@@ -149,7 +172,23 @@ pub fn match_length_baseline(code: Int) -> Int
 //     println("${zstdseq.match_length_extra_bits(0)}")      // 0
 // ```
 pub fn match_length_extra_bits(code: Int) -> Int
-    todo("zstd-nv.zstdseq.match_length_extra_bits")
+    if code < 0 or code > 52
+        return -1
+    if code < 32
+        return 0
+    if code < 36
+        return 1
+    if code < 38
+        return 2
+    if code < 40
+        return 3
+    if code < 42
+        return 4
+    if code == 42
+        return 5
+    if code == 43
+        return 7
+    code - 36
 
 // How many extra bits an offset code reads: the code itself.
 //
@@ -164,7 +203,7 @@ pub fn match_length_extra_bits(code: Int) -> Int
 //     println("${zstdseq.offset_extra_bits(5)}")            // 5
 // ```
 pub fn offset_extra_bits(code: Int) -> Int
-    todo("zstd-nv.zstdseq.offset_extra_bits")
+    code
 
 // The three distances a sequence may reuse instead of spelling one
 // out.
@@ -196,7 +235,7 @@ pub struct ZstOffsetHistory
 //     println("${zstdseq.start_history().third}")           // 8
 // ```
 pub fn start_history() -> ZstOffsetHistory
-    todo("zstd-nv.zstdseq.start_history")
+    ZstOffsetHistory { first: 1, second: 4, third: 8 }
 
 // **Resolve an offset value against the repeat history.**
 //
@@ -228,7 +267,30 @@ pub fn start_history() -> ZstOffsetHistory
 // ```
 pub fn resolve_offset(h: ZstOffsetHistory, offset_value: Int,
                       literals_length: Int) -> Result<ZstOffsetResolved, ZstFault>
-    todo("zstd-nv.zstdseq.resolve_offset")
+    if offset_value > 3
+        let distance = offset_value - 3
+        return Ok(ZstOffsetResolved { offset: distance,
+                                      history: ZstOffsetHistory { first: distance, second: h.first,
+                                                                  third: h.second } })
+    var slot = offset_value
+    if literals_length == 0
+        slot = slot + 1
+    if slot == 1
+        return Ok(ZstOffsetResolved { offset: h.first, history: h })
+    if slot == 2
+        return Ok(ZstOffsetResolved { offset: h.second,
+                                      history: ZstOffsetHistory { first: h.second, second: h.first,
+                                                                  third: h.third } })
+    if slot == 3
+        return Ok(ZstOffsetResolved { offset: h.third,
+                                      history: ZstOffsetHistory { first: h.third, second: h.first,
+                                                                  third: h.second } })
+    let distance = h.first - 1
+    if distance < 1
+        return Err(zstderror.fault(ZstZeroOffset, zstderror.here(0, -1, -1)))
+    Ok(ZstOffsetResolved { offset: distance,
+                           history: ZstOffsetHistory { first: distance, second: h.first,
+                                                       third: h.second } })
 
 // A resolved offset and the history after it.
 //
@@ -263,7 +325,7 @@ pub struct ZstOffsetResolved
 // ```
 pub struct ZstWindow
     // The ring, `size` bytes.
-    data: Bytes
+    var data: Bytes
     // How many bytes it holds.
     size: Int
     // Where the next byte goes, `0 ..= size - 1`.
@@ -287,7 +349,8 @@ pub struct ZstWindow
 //     println("${zstdseq.window(65536).size}")              // 65536
 // ```
 pub fn window(size: Int) -> ZstWindow
-    todo("zstd-nv.zstdseq.window")
+    let kept = max_of(size, 1024)
+    ZstWindow { data: bytes.zeros(kept), size: kept, at: 0, produced: 0 }
 
 // A window of `size` bytes primed with a prefix.
 //
@@ -309,7 +372,12 @@ pub fn window(size: Int) -> ZstWindow
 //     println("${zstdseq.window_of(bytes.zeros(8), 65536).produced}")   // 8
 // ```
 pub fn window_of(prefix: Bytes, size: Int) -> ZstWindow
-    todo("zstd-nv.zstdseq.window_of")
+    var w = window(size)
+    let n = bytes.len(prefix)
+    let from = max_of(0, n - w.size)
+    var ring = w.data
+    let at = ring_put(var ring, w.size, 0, prefix, from, n - from)
+    ZstWindow { data: w.data, size: w.size, at: at, produced: n }
 
 // How far back a match may legally reach right now.
 //
@@ -324,7 +392,7 @@ pub fn window_of(prefix: Bytes, size: Int) -> ZstWindow
 //     println("${zstdseq.reach(zstdseq.window(65536))}")    // 0
 // ```
 pub fn reach(w: ZstWindow) -> Int
-    todo("zstd-nv.zstdseq.reach")
+    min_of(w.size, w.produced)
 
 // The last `n` bytes the window produced.
 //
@@ -340,7 +408,15 @@ pub fn reach(w: ZstWindow) -> Int
 //     println("${bytes.len(zstdseq.tail(zstdseq.window(1024), 4))}")   // 0
 // ```
 pub fn tail(w: ZstWindow, n: Int) -> Bytes
-    todo("zstd-nv.zstdseq.tail")
+    let m = min_of(max_of(n, 0), reach(w))
+    var out = bytes.zeros(m)
+    var from = w.at - m
+    if from < 0
+        from = from + w.size
+    let first = min_of(m, w.size - from)
+    bytes.copy_into(out, 0, w.data, from, first)
+    bytes.copy_into(out, first, w.data, 0, m - first)
+    out
 
 // **Execute one sequence against the window.**
 //
@@ -363,9 +439,38 @@ pub fn tail(w: ZstWindow, n: Int) -> Bytes
 //         Ok(_)  => println("copied")
 //         Err(_) => println("offset past the window")       // this one
 // ```
-pub fn execute(w: ZstWindow, s: ZstSequence, literals: Bytes,
+pub fn execute(var w: ZstWindow, s: ZstSequence, literals: Bytes,
                from: Int) -> Result<ZstExecuted, ZstFault>
-    todo("zstd-nv.zstdseq.execute")
+    let ll = s.literals_length
+    if ll < 0 or from < 0 or from + ll > bytes.len(literals)
+        return Err(zstderror.fault(ZstLiteralsNotConsumed(from + ll, bytes.len(literals)),
+                                   zstderror.here(0, -1, -1)))
+    let available = min_of(w.size, w.produced + ll)
+    if s.offset < 1
+        return Err(zstderror.fault(ZstZeroOffset, zstderror.here(0, -1, -1)))
+    if s.offset > available
+        return Err(zstderror.fault(ZstOffsetTooLarge(s.offset, available),
+                                   zstderror.here(0, -1, -1)))
+    var out = bytes.zeros(ll + s.match_length)
+    bytes.copy_into(out, 0, literals, from, ll)
+    var ring = w.data
+    var at = ring_put(var ring, w.size, w.at, literals, from, ll)
+    var read = at - s.offset
+    if read < 0
+        read = read + w.size
+    for i in 0..s.match_length
+        let b = bytes.byte_at(ring, read) ?? 0
+        bytes.set_u8(ring, at, b)
+        bytes.set_u8(out, ll + i, b)
+        read = read + 1
+        if read == w.size
+            read = 0
+        at = at + 1
+        if at == w.size
+            at = 0
+    Ok(ZstExecuted { window: ZstWindow { data: w.data, size: w.size, at: at,
+                                         produced: w.produced + ll + s.match_length },
+                     out: out, literals_at: from + ll })
 
 // The window after a sequence, what it emitted, and how far into the
 // literals it got.
@@ -405,9 +510,16 @@ pub struct ZstExecuted
 //         Ok(e)  => println("${bytes.len(e.out)}")          // 4
 //         Err(_) => println("not enough literals")
 // ```
-pub fn emit_literals(w: ZstWindow, literals: Bytes, from: Int,
+pub fn emit_literals(var w: ZstWindow, literals: Bytes, from: Int,
                      n: Int) -> Result<ZstExecuted, ZstFault>
-    todo("zstd-nv.zstdseq.emit_literals")
+    if n < 0 or from < 0 or from + n > bytes.len(literals)
+        return Err(zstderror.fault(ZstLiteralsNotConsumed(from + n, bytes.len(literals)),
+                                   zstderror.here(0, -1, -1)))
+    var ring = w.data
+    let at = ring_put(var ring, w.size, w.at, literals, from, n)
+    Ok(ZstExecuted { window: ZstWindow { data: w.data, size: w.size, at: at,
+                                         produced: w.produced + n },
+                     out: bytes.slice(literals, from, from + n), literals_at: from + n })
 
 // Decode a block's whole sequences section.
 //
@@ -439,7 +551,54 @@ pub fn emit_literals(w: ZstWindow, literals: Bytes, from: Int,
 // ```
 pub fn decode_sequences(tables: ZstSeqTables, history: ZstOffsetHistory, src: Bytes, at: Int,
                         len: Int, count: Int) -> Result<ZstSequences, ZstFault>
-    todo("zstd-nv.zstdseq.decode_sequences")
+    if count == 0
+        return Ok(ZstSequences { items: [], history: history })
+    let lo = at
+    var p = zstdrev.start(src, lo, at + len)
+    if p < 0
+        return Err(bad_stream())
+    let ll = tables.literal_lengths
+    let of = tables.offsets
+    let ml = tables.match_lengths
+    var s_ll = zstdrev.peek(src, lo, p, ll.accuracy_log)
+    p = p - ll.accuracy_log
+    var s_of = zstdrev.peek(src, lo, p, of.accuracy_log)
+    p = p - of.accuracy_log
+    var s_ml = zstdrev.peek(src, lo, p, ml.accuracy_log)
+    p = p - ml.accuracy_log
+    var items: [ZstSequence] = []
+    var hist = history
+    for i in 0..count
+        let of_code = of.symbols[s_of]
+        let ml_code = ml.symbols[s_ml]
+        let ll_code = ll.symbols[s_ll]
+        if of_code > 31 or ml_code > 52 or ll_code > 35
+            return Err(bad_stream())
+        let offset_value = (1 << of_code) + zstdrev.peek(src, lo, p, of_code)
+        p = p - of_code
+        let ml_bits = match_length_extra_bits(ml_code)
+        let match_length = match_length_baseline(ml_code) + zstdrev.peek(src, lo, p, ml_bits)
+        p = p - ml_bits
+        let ll_bits = literal_length_extra_bits(ll_code)
+        let literals_length = literal_length_baseline(ll_code) + zstdrev.peek(src, lo, p, ll_bits)
+        p = p - ll_bits
+        let resolved = resolve_offset(hist, offset_value, literals_length)!
+        hist = resolved.history
+        list.push(items, ZstSequence { literals_length: literals_length,
+                                       match_length: match_length, offset: resolved.offset })
+        if i < count - 1
+            let nb_ll = ll.bits[s_ll]
+            s_ll = ll.baselines[s_ll] + zstdrev.peek(src, lo, p, nb_ll)
+            p = p - nb_ll
+            let nb_ml = ml.bits[s_ml]
+            s_ml = ml.baselines[s_ml] + zstdrev.peek(src, lo, p, nb_ml)
+            p = p - nb_ml
+            let nb_of = of.bits[s_of]
+            s_of = of.baselines[s_of] + zstdrev.peek(src, lo, p, nb_of)
+            p = p - nb_of
+    if p != 0
+        return Err(bad_stream())
+    Ok(ZstSequences { items: items, history: hist })
 
 // A block's sequences, and the state to decode the next block with.
 //
@@ -455,3 +614,32 @@ pub struct ZstSequences
     items: [ZstSequence]
     // The repeat-offset history after the last of them.
     history: ZstOffsetHistory
+
+fn bad_stream() -> ZstFault
+    zstderror.fault(ZstBadBitstream("sequences"), zstderror.here(0, -1, -1))
+
+fn min_of(a: Int, b: Int) -> Int
+    if a < b
+        return a
+    b
+
+fn max_of(a: Int, b: Int) -> Int
+    if a > b
+        return a
+    b
+
+// Copy `n` bytes of `src` from `from` into the ring at `at`, wrapping at
+// the end, and answer where the next byte goes. A run longer than the
+// ring leaves only its last `size` bytes behind.
+fn ring_put(var data: Bytes, size: Int, at: Int, src: Bytes, from: Int, n: Int) -> Int
+    var start = from
+    var count = n
+    var pos = at
+    if count > size
+        pos = (pos + count - size) % size
+        start = start + count - size
+        count = size
+    let first = min_of(count, size - pos)
+    bytes.copy_into(data, pos, src, start, first)
+    bytes.copy_into(data, 0, src, start + first, count - first)
+    (pos + count) % size

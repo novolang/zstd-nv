@@ -50,6 +50,10 @@
 
 use zstddict
 use zstderror
+use zstdframe
+use zstdseq
+use zstdfse
+use zstdxxh
 
 // How hard the encoder is asked to work: `1 ..= 22`.
 //
@@ -89,7 +93,9 @@ pub struct ZstLevel
 //         Err(_) => println("out of range")                 // this one
 // ```
 pub fn level(n: Int) -> Result<ZstLevel, ZstFault>
-    todo("zstd-nv.zstdenc.level")
+    if n < 1 or n > 22
+        return Err(bad_parameter(n))
+    Ok(ZstLevel { number: n })
 
 // Level 1: the fastest, and the smallest window.
 //
@@ -100,7 +106,7 @@ pub fn level(n: Int) -> Result<ZstLevel, ZstFault>
 //     println("${zstdenc.fastest().number}")                // 1
 // ```
 pub fn fastest() -> ZstLevel
-    todo("zstd-nv.zstdenc.fastest")
+    ZstLevel { number: 1 }
 
 // Level 3: the reference tool's default, and this package's.
 //
@@ -116,7 +122,7 @@ pub fn fastest() -> ZstLevel
 //     println("${zstdenc.balanced().number}")               // 3
 // ```
 pub fn balanced() -> ZstLevel
-    todo("zstd-nv.zstdenc.balanced")
+    ZstLevel { number: 3 }
 
 // Level 22: the largest window and the longest chain walk this encoder
 // will do.
@@ -133,7 +139,7 @@ pub fn balanced() -> ZstLevel
 //     println("${zstdenc.smallest().number}")               // 22
 // ```
 pub fn smallest() -> ZstLevel
-    todo("zstd-nv.zstdenc.smallest")
+    ZstLevel { number: 22 }
 
 // The level's number, for a caller writing it into a log line.
 //
@@ -144,7 +150,7 @@ pub fn smallest() -> ZstLevel
 //     println("${zstdenc.level_number(zstdenc.fastest())}") // 1
 // ```
 pub fn level_number(l: ZstLevel) -> Int
-    todo("zstd-nv.zstdenc.level_number")
+    l.number
 
 // The window this level uses, in bytes.
 //
@@ -168,7 +174,7 @@ pub fn level_number(l: ZstLevel) -> Int
 //     println("${zstdenc.window_of(zstdenc.fastest())}")    // 524288
 // ```
 pub fn window_of(l: ZstLevel) -> Int
-    todo("zstd-nv.zstdenc.window_of")
+    1 << window_log(l)
 
 // An encoder mid-frame.
 //
@@ -210,6 +216,11 @@ pub struct ZstEncoder
     taken: Int
     // Frame bytes produced so far.
     written: Int
+    // The content already packed that a match may still reach, with the
+    // dictionary's content in front of it.
+    history: Bytes
+    // The running XXH64 of the content, for the trailer.
+    hash: ZstXxh64
 
 // An encoder at the start of a frame.
 //
@@ -224,7 +235,10 @@ pub struct ZstEncoder
 //     println("${zstdenc.taken(zstdenc.encoder(zstdenc.balanced()))}")     // 0
 // ```
 pub fn encoder(l: ZstLevel) -> ZstEncoder
-    todo("zstd-nv.zstdenc.encoder")
+    ZstEncoder { level: l, state: 0, pending: bytes.zeros(0), heads: [], chain: [],
+                 table_log: 14 + l.number / 4, block_size: zstdframe.max_block_size(),
+                 checksum: false, declared_size: -1, dictionary: None, taken: 0, written: 0,
+                 history: bytes.zeros(0), hash: zstdxxh.start(0) }
 
 // Write a content checksum in the trailer.
 //
@@ -242,7 +256,7 @@ pub fn encoder(l: ZstLevel) -> ZstEncoder
 //     println("${zstdenc.taken(e)}")                        // 0
 // ```
 pub fn with_checksum(e: ZstEncoder) -> ZstEncoder
-    todo("zstd-nv.zstdenc.with_checksum")
+    rebuilt(e, e.table_log, e.block_size, true, e.declared_size, e.dictionary)
 
 // Declare the content size in the frame header.
 //
@@ -264,7 +278,7 @@ pub fn with_checksum(e: ZstEncoder) -> ZstEncoder
 //     println("${zstdenc.taken(e)}")                        // 0
 // ```
 pub fn with_content_size(e: ZstEncoder, n: Int) -> ZstEncoder
-    todo("zstd-nv.zstdenc.with_content_size")
+    rebuilt(e, e.table_log, e.block_size, e.checksum, n, e.dictionary)
 
 // Compress against a dictionary.
 //
@@ -284,7 +298,7 @@ pub fn with_content_size(e: ZstEncoder, n: Int) -> ZstEncoder
 //     println("${zstdenc.taken(e)}")                        // 0
 // ```
 pub fn with_dictionary(e: ZstEncoder, d: ZstDict) -> ZstEncoder
-    todo("zstd-nv.zstdenc.with_dictionary")
+    rebuilt(e, e.table_log, e.block_size, e.checksum, e.declared_size, Some(d))
 
 // Size the match table, in `log2` entries.
 //
@@ -304,7 +318,9 @@ pub fn with_dictionary(e: ZstEncoder, d: ZstDict) -> ZstEncoder
 //         Err(_) => println("out of range")                 // this one
 // ```
 pub fn with_table_log(e: ZstEncoder, log: Int) -> Result<ZstEncoder, ZstFault>
-    todo("zstd-nv.zstdenc.with_table_log")
+    if log < 10 or log > 24
+        return Err(bad_parameter(log))
+    Ok(rebuilt(e, log, e.block_size, e.checksum, e.declared_size, e.dictionary))
 
 // How many content bytes go in one block.
 //
@@ -321,7 +337,9 @@ pub fn with_table_log(e: ZstEncoder, log: Int) -> Result<ZstEncoder, ZstFault>
 //         Err(_) => println("out of range")
 // ```
 pub fn with_block_size(e: ZstEncoder, n: Int) -> Result<ZstEncoder, ZstFault>
-    todo("zstd-nv.zstdenc.with_block_size")
+    if n < 1024 or n > zstdframe.max_block_size()
+        return Err(bad_parameter(n))
+    Ok(rebuilt(e, e.table_log, n, e.checksum, e.declared_size, e.dictionary))
 
 // Push content in; get back the encoder and whatever frame bytes are
 // finished.
@@ -341,7 +359,19 @@ pub fn with_block_size(e: ZstEncoder, n: Int) -> Result<ZstEncoder, ZstFault>
 //     println("${bytes.len(out) >= 0}")                      // true
 // ```
 pub fn push(e: ZstEncoder, chunk: Bytes) -> (ZstEncoder, Bytes)
-    todo("zstd-nv.zstdenc.push")
+    if e.state == STATE_CLOSED
+        return (e, bytes.zeros(0))
+    var run = open_run(e)
+    var out: [Bytes] = []
+    begin(var run, var out)
+    run.pending = bytes.concat([run.pending, chunk])
+    run.taken = run.taken + bytes.len(chunk)
+    run.hash = zstdxxh.feed(run.hash, chunk)
+    while bytes.len(run.pending) > e.block_size
+        let block = bytes.slice(run.pending, 0, e.block_size)
+        run.pending = bytes.slice(run.pending, e.block_size, bytes.len(run.pending))
+        emit_block(var run, block, false, var out)
+    settle(var run, var out)
 
 // Close the frame: the last block, and the trailer.
 //
@@ -358,7 +388,21 @@ pub fn push(e: ZstEncoder, chunk: Bytes) -> (ZstEncoder, Bytes)
 //         Err(_) => println("declared size not met")
 // ```
 pub fn close(e: ZstEncoder) -> Result<Bytes, ZstFault>
-    todo("zstd-nv.zstdenc.close")
+    if e.state == STATE_CLOSED
+        return Ok(bytes.zeros(0))
+    if e.declared_size >= 0 and e.declared_size != e.taken
+        return Err(zstderror.fault(ZstContentSizeMismatch(e.declared_size, e.taken),
+                                   zstderror.here(0, -1, -1)))
+    var run = open_run(e)
+    var out: [Bytes] = []
+    begin(var run, var out)
+    emit_block(var run, run.pending, true, var out)
+    run.pending = bytes.zeros(0)
+    if e.checksum
+        list.push(out, bytes.u32_le(zstdxxh.truncate32(zstdxxh.finish(run.hash))))
+    run.state = STATE_CLOSED
+    let (_next, frame) = settle(var run, var out)
+    Ok(frame)
 
 // Content bytes taken so far.
 //
@@ -369,7 +413,7 @@ pub fn close(e: ZstEncoder) -> Result<Bytes, ZstFault>
 //     println("${zstdenc.taken(zstdenc.encoder(zstdenc.fastest()))}")      // 0
 // ```
 pub fn taken(e: ZstEncoder) -> Int
-    todo("zstd-nv.zstdenc.taken")
+    e.taken
 
 // Content bytes accepted but not yet packed into a block.
 //
@@ -380,7 +424,7 @@ pub fn taken(e: ZstEncoder) -> Int
 //     println("${zstdenc.pending(zstdenc.encoder(zstdenc.fastest()))}")    // 0
 // ```
 pub fn pending(e: ZstEncoder) -> Int
-    todo("zstd-nv.zstdenc.pending")
+    bytes.len(e.pending)
 
 // Compress a whole buffer into a whole frame.
 //
@@ -399,7 +443,9 @@ pub fn pending(e: ZstEncoder) -> Int
 //         Err(_) => println("refused")
 // ```
 pub fn compress(data: Bytes, l: ZstLevel) -> Result<Bytes, ZstFault>
-    todo("zstd-nv.zstdenc.compress")
+    let (next, head) = push(with_content_size(encoder(l), bytes.len(data)), data)
+    let tail = close(next)!
+    Ok(bytes.concat([head, tail]))
 
 // The largest frame `n` content bytes can produce.
 //
@@ -416,7 +462,7 @@ pub fn compress(data: Bytes, l: ZstLevel) -> Result<Bytes, ZstFault>
 //     println("${zstdenc.compress_bound(0) > 0}")           // true
 // ```
 pub fn compress_bound(n: Int) -> Int
-    todo("zstd-nv.zstdenc.compress_bound")
+    n + 18 + 3 * (n / 1024 + 1) + 4
 
 // A skippable frame carrying arbitrary bytes.
 //
@@ -437,4 +483,348 @@ pub fn compress_bound(n: Int) -> Int
 //         Err(_) => println("bad tag")
 // ```
 pub fn skippable_frame(tag: Int, content: Bytes) -> Result<Bytes, ZstFault>
-    todo("zstd-nv.zstdenc.skippable_frame")
+    if tag < 0 or tag > 15
+        return Err(bad_parameter(tag))
+    Ok(bytes.concat([bytes.u32_le(zstdframe.skippable_magic_base() + tag),
+                     bytes.u32_le(bytes.len(content)), content]))
+
+const STATE_NEW = 0
+const STATE_OPEN = 1
+const STATE_CLOSED = 2
+
+fn bad_parameter(n: Int) -> ZstFault
+    zstderror.fault(ZstBadParameter(n), zstderror.here(0, -1, -1))
+
+fn window_log(l: ZstLevel) -> Int
+    19 + (l.number - 1) * 4 / 21
+
+fn min_int(a: Int, b: Int) -> Int
+    if a < b
+        return a
+    b
+
+fn rebuilt(e: ZstEncoder, table_log: Int, block_size: Int, checksum: Bool, declared: Int,
+           dict: ?ZstDict) -> ZstEncoder
+    ZstEncoder { level: e.level, state: e.state, pending: e.pending, heads: e.heads,
+                 chain: e.chain, table_log: table_log, block_size: block_size,
+                 checksum: checksum, declared_size: declared, dictionary: dict,
+                 taken: e.taken, written: e.written, history: e.history, hash: e.hash }
+
+// The encoder while a call is running: its settings, and the parts of
+// its state that change, writable.
+struct EncRun
+    cfg: ZstEncoder
+    var state: Int
+    var pending: Bytes
+    var heads: [Int]
+    var chain: [Int]
+    var history: Bytes
+    var taken: Int
+    var written: Int
+    var hash: ZstXxh64
+
+fn open_run(e: ZstEncoder) -> EncRun
+    EncRun { cfg: e, state: e.state, pending: bytes.clone(e.pending), heads: list.clone(e.heads),
+             chain: list.clone(e.chain), history: bytes.clone(e.history), taken: e.taken, written: e.written,
+             hash: e.hash }
+
+fn settle(var r: EncRun, var out: [Bytes]) -> (ZstEncoder, Bytes)
+    let produced = bytes.concat(out)
+    let e = r.cfg
+    (ZstEncoder { level: e.level, state: r.state, pending: r.pending, heads: r.heads,
+                  chain: r.chain, table_log: e.table_log, block_size: e.block_size,
+                  checksum: e.checksum, declared_size: e.declared_size,
+                  dictionary: e.dictionary, taken: r.taken,
+                  written: r.written + bytes.len(produced), history: r.history,
+                  hash: r.hash }, produced)
+
+// How far back a match may reach: bounded by the window the frame
+// declares and by the memory the hash chain is allowed.
+fn reach_of(cfg: ZstEncoder) -> Int
+    min_int(window_of(cfg.level), 1 << min_int(20, cfg.table_log + 3))
+
+// Write the frame header on the first call and index a dictionary.
+fn begin(var r: EncRun, var out: [Bytes])
+    if r.state != STATE_NEW
+        return
+    r.state = STATE_OPEN
+    let cfg = r.cfg
+    var dict_id = 0
+    if let Some(d) = cfg.dictionary
+        dict_id = d.id
+        let keep = min_int(bytes.len(d.content), reach_of(cfg))
+        r.history = bytes.slice(d.content, bytes.len(d.content) - keep, bytes.len(d.content))
+    r.heads = list.zeros(1 << cfg.table_log)
+    r.chain = list.zeros(bytes.len(r.history))
+    index_all(var r)
+    var descriptor = 0
+    var fields: [Bytes] = []
+    list.push(fields, bytes.u8((window_log(cfg.level) - 10) << 3))
+    if dict_id > 0
+        var flag = 3
+        var width = 4
+        if dict_id < 256
+            flag = 1
+            width = 1
+        else
+            if dict_id < 65536
+                flag = 2
+                width = 2
+        descriptor = descriptor | flag
+        list.push(fields, bytes.slice(bytes.u32_le(dict_id), 0, width))
+    let n = cfg.declared_size
+    if n >= 0
+        if n >= 256 and n < 65792
+            descriptor = descriptor | (1 << 6)
+            list.push(fields, bytes.u16_le(n - 256))
+        else
+            if n < 4294967296
+                descriptor = descriptor | (2 << 6)
+                list.push(fields, bytes.u32_le(n))
+            else
+                descriptor = descriptor | (3 << 6)
+                list.push(fields, bytes.u64_le(n))
+    if cfg.checksum
+        descriptor = descriptor | 4
+    list.push(out, bytes.u32_le(zstdframe.magic()))
+    list.push(out, bytes.u8(descriptor))
+    for f in fields
+        list.push(out, bytes.clone(f))
+
+fn hash_at(buf: Bytes, pos: Int, table_log: Int) -> Int
+    let v = bytes.u32_le_at(buf, pos) ?? 0
+    (int.wrapping_mul(v, 2654435761) & 0xFFFFFFFF) >>> (32 - table_log)
+
+// Index every position of the history. Used for a dictionary and after
+// the history is trimmed.
+fn index_all(var r: EncRun)
+    let n = bytes.len(r.history)
+    r.chain = list.zeros(n)
+    r.heads = list.zeros(1 << r.cfg.table_log)
+    var pos = 0
+    while pos + 4 <= n
+        let h = hash_at(r.history, pos, r.cfg.table_log)
+        r.chain[pos] = r.heads[h]
+        r.heads[h] = pos + 1
+        pos = pos + 1
+
+// Pack one block of content: find its matches against the history,
+// then write whichever of a run, a compressed or a raw block is
+// smallest.
+fn emit_block(var r: EncRun, data: Bytes, last: Bool, var out: [Bytes])
+    let n = bytes.len(data)
+    let found = find_matches(var r, data)
+    var flag = 0
+    if last
+        flag = 1
+    if n >= 4 and is_run(data)
+        list.push(out, u24(flag | (1 << 1) | (n << 3)))
+        list.push(out, bytes.slice(data, 0, 1))
+        return
+    if list.len(found.items) > 0
+        let packed = pack_block(found.items, found.literals)
+        if bytes.len(packed) < n
+            list.push(out, u24(flag | (2 << 1) | (bytes.len(packed) << 3)))
+            list.push(out, bytes.clone(packed))
+            return
+    list.push(out, u24(flag | (n << 3)))
+    list.push(out, bytes.clone(data))
+
+fn is_run(data: Bytes) -> Bool
+    let first = bytes.byte_at(data, 0) ?? 0
+    bytes.count_byte(data, first) == bytes.len(data)
+
+// The sequences a block holds and the literals between them.
+struct Found
+    items: [ZstSequence]
+    literals: Bytes
+
+// Greedy hash-chain match finding over the history and the block, then
+// the history grows by the block.
+fn find_matches(var r: EncRun, data: Bytes) -> Found
+    let cfg = r.cfg
+    let reach = reach_of(cfg)
+    let depth = max_depth(cfg.level.number)
+    let hl = bytes.len(r.history)
+    let work = bytes.concat([r.history, data])
+    let n = bytes.len(work)
+    var heads = list.clone(r.heads)
+    var chain = list.clone(r.chain)
+    for _k in hl..n
+        list.push(chain, 0)
+    var items: [ZstSequence] = []
+    var literals: [Bytes] = []
+    var anchor = hl
+    var pos = hl
+    while pos + 4 <= n
+        let h = hash_at(work, pos, cfg.table_log)
+        var cand = heads[h]
+        var steps = 0
+        var best_len = 3
+        var best_off = 0
+        while cand > 0 and steps < depth and pos - (cand - 1) <= reach
+            let len = common(work, cand - 1, pos, n)
+            if len > best_len
+                best_len = len
+                best_off = pos - (cand - 1)
+            cand = chain[cand - 1]
+            steps = steps + 1
+        chain[pos] = heads[h]
+        heads[h] = pos + 1
+        if best_off > 0
+            list.push(items, ZstSequence { literals_length: pos - anchor,
+                                           match_length: best_len, offset: best_off })
+            list.push(literals, bytes.slice(work, anchor, pos))
+            var inner = pos + 1
+            while inner < pos + best_len
+                if inner + 4 <= n
+                    let hi = hash_at(work, inner, cfg.table_log)
+                    chain[inner] = heads[hi]
+                    heads[hi] = inner + 1
+                inner = inner + 1
+            pos = pos + best_len
+            anchor = pos
+        else
+            pos = pos + 1
+    list.push(literals, bytes.slice(work, anchor, n))
+    r.heads = heads
+    r.chain = chain
+    r.history = bytes.clone(work)
+    if n > 2 * reach
+        r.history = bytes.slice(work, n - reach, n)
+        index_all(var r)
+    Found { items: items, literals: bytes.concat(literals) }
+
+fn max_depth(level: Int) -> Int
+    if level * level / 4 > 1
+        return level * level / 4
+    1
+
+// The length of the common prefix of `buf` at `a` and at `b`, up to `end`.
+fn common(buf: Bytes, a: Int, b: Int, end: Int) -> Int
+    var k = 0
+    while b + k < end and (bytes.byte_at(buf, a + k) ?? 0) == (bytes.byte_at(buf, b + k) ?? 1)
+        k = k + 1
+    k
+
+// A compressed block: raw literals, the sequence count, the predefined
+// tables, and the sequences.
+fn pack_block(items: [ZstSequence], literals: Bytes) -> Bytes
+    let n = bytes.len(literals)
+    var head = bytes.zeros(0)
+    if n < 32
+        head = bytes.u8(n << 3)
+    else
+        if n < 4096
+            head = bytes.u16_le((n << 4) | 4)
+        else
+            head = u24((n << 4) | 12)
+    let count = list.len(items)
+    var counted = bytes.u8(count)
+    if count >= 128
+        if count < 0x7F00
+            counted = bytes.concat([bytes.u8((count >> 8) + 128), bytes.u8(count & 255)])
+        else
+            counted = bytes.concat([bytes.u8(255), bytes.u16_le(count - 0x7F00)])
+    bytes.concat([head, literals, counted, bytes.u8(0), sequence_stream(items)])
+
+// The backward bit stream of the sequences section, written in the
+// order the decoder reads it reversed.
+fn sequence_stream(items: [ZstSequence]) -> Bytes
+    let ll_table = zstdfse.predefined(ZstLiteralLengthStream)
+    let of_table = zstdfse.predefined(ZstOffsetStream)
+    let ml_table = zstdfse.predefined(ZstMatchLengthStream)
+    let n = list.len(items)
+    var ll_codes: [Int] = []
+    var of_codes: [Int] = []
+    var ml_codes: [Int] = []
+    var of_values: [Int] = []
+    for s in items
+        list.push(ll_codes, code_of(s.literals_length, 0, 35))
+        list.push(ml_codes, code_of(s.match_length, 1, 52))
+        let value = s.offset + 3
+        list.push(of_values, value)
+        list.push(of_codes, bits.bit_len(value) - 1)
+    let ll_states = states_for(ll_table, ll_codes)
+    let of_states = states_for(of_table, of_codes)
+    let ml_states = states_for(ml_table, ml_codes)
+    var w = BitSink { bytes: [], acc: 0, count: 0 }
+    var i = n - 1
+    while i >= 0
+        put(var w, items[i].literals_length - zstdseq.literal_length_baseline(ll_codes[i]),
+            zstdseq.literal_length_extra_bits(ll_codes[i]))
+        put(var w, items[i].match_length - zstdseq.match_length_baseline(ml_codes[i]),
+            zstdseq.match_length_extra_bits(ml_codes[i]))
+        put(var w, of_values[i] - (1 << of_codes[i]), of_codes[i])
+        if i > 0
+            put_update(var w, of_table, of_states, i - 1)
+            put_update(var w, ml_table, ml_states, i - 1)
+            put_update(var w, ll_table, ll_states, i - 1)
+        i = i - 1
+    put(var w, ml_states[0], ml_table.accuracy_log)
+    put(var w, of_states[0], of_table.accuracy_log)
+    put(var w, ll_states[0], ll_table.accuracy_log)
+    put(var w, 1, 1)
+    if w.count > 0
+        list.push(w.bytes, w.acc)
+    bytes.from_byte_list(w.bytes)
+
+// The code of a literal length (kind 0) or a match length (kind 1): the
+// largest code whose baseline does not exceed the value.
+fn code_of(value: Int, kind: Int, top: Int) -> Int
+    var lo = 0
+    var hi = top
+    while lo < hi
+        let mid = (lo + hi + 1) / 2
+        var base = zstdseq.literal_length_baseline(mid)
+        if kind == 1
+            base = zstdseq.match_length_baseline(mid)
+        if base <= value
+            lo = mid
+        else
+            hi = mid - 1
+    lo
+
+// The states a stream passes through, from the last symbol back: each
+// state is the one of the symbol's states whose range of next-states
+// contains the state that follows. The list is indexed by sequence, and
+// the transition bits out of state `i` are `states[i + 1]` less the
+// baseline of `states[i]`.
+fn states_for(t: ZstFseTable, codes: [Int]) -> [Int]
+    let n = list.len(codes)
+    let size = 1 << t.accuracy_log
+    var lookup: [Int] = list.zeros((zstdfse.max_symbol(t.stream) + 1) * size)
+    for u in 0..size
+        let width = 1 << t.bits[u]
+        for x in t.baselines[u]..(t.baselines[u] + width)
+            lookup[t.symbols[u] * size + x] = u
+    var states: [Int] = list.zeros(n)
+    states[n - 1] = lookup[codes[n - 1] * size]
+    var i = n - 2
+    while i >= 0
+        states[i] = lookup[codes[i] * size + states[i + 1]]
+        i = i - 1
+    states
+
+fn put_update(var w: BitSink, t: ZstFseTable, states: [Int], i: Int)
+    let u = states[i]
+    put(var w, states[i + 1] - t.baselines[u], t.bits[u])
+
+// A bit writer, least significant bit first.
+struct BitSink
+    var bytes: [Int]
+    var acc: Int
+    var count: Int
+
+fn put(var w: BitSink, value: Int, width: Int)
+    if width == 0
+        return
+    w.acc = w.acc | (value << w.count)
+    w.count = w.count + width
+    while w.count >= 8
+        list.push(w.bytes, w.acc & 255)
+        w.acc = w.acc >>> 8
+        w.count = w.count - 8
+
+fn u24(v: Int) -> Bytes
+    bytes.slice(bytes.u32_le(v), 0, 3)

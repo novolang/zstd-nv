@@ -71,6 +71,10 @@ use zstderror
 use zstdframe
 use zstddict
 use zstdseq
+use zstdfse
+use zstdlit
+use zstdxxh
+use bitstream
 
 // A decoder between chunks.
 //
@@ -122,6 +126,27 @@ pub struct ZstDecoder
     dictionary: ?ZstDict
     // The sticky failure, or absent.
     failure: ?ZstFault
+    // Bytes received and not yet consumed: a frame header, a block or a
+    // checksum that has not fully arrived.
+    pending: Bytes
+    // How many blocks of the current frame are finished.
+    block: Int
+    // Content bytes the current frame has produced.
+    frame_out: Int
+    // The running XXH64 of the current frame's content.
+    check: ZstXxh64
+    // The Huffman table the last compressed literals section left, for
+    // a treeless section to reuse.
+    huffman: ?ZstHufTable
+    // The three FSE tables in force, for repeat mode.
+    tables: ZstSeqTables
+    // The three most recent offsets.
+    history: ZstOffsetHistory
+    // The dictionary identifier the current frame named and the caller
+    // did not supply, or -1.
+    missing: Int
+    // How many Zstandard frames, skippable ones excluded, are finished.
+    standard: Int
 
 // A skippable frame that was passed over.
 //
@@ -161,7 +186,13 @@ pub struct ZstSkippable
 //         None    => println("ready")                       // this one
 // ```
 pub fn decoder() -> ZstDecoder
-    todo("zstd-nv.zstddec.decoder")
+    ZstDecoder { state: STATE_FRAME, window: zstdseq.window(0), frame: None, frames: 0,
+                 skipped: None, consumed: 0, produced: 0,
+                 window_limit: zstdframe.default_window_limit(), limit: -1, strict: false,
+                 dictionary: None, failure: None, pending: bytes.zeros(0), block: 0,
+                 frame_out: 0, check: zstdxxh.start(0), huffman: None,
+                 tables: zstdfse.start_tables(), history: zstdseq.start_history(),
+                 missing: -1, standard: 0 }
 
 // Cap the window this decoder will build for a frame.
 //
@@ -182,7 +213,12 @@ pub fn decoder() -> ZstDecoder
 //     println("${zstddec.window_limit_of(d)}")              // 1048576
 // ```
 pub fn with_window_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
-    todo("zstd-nv.zstddec.with_window_limit")
+    var run = open_run(d, bytes.zeros(0))
+    run.window_limit = cap
+    if cap < zstdframe.min_window() and run.failure == None
+        run.failure = Some(zstderror.fault(ZstBadParameter(cap), zstderror.here(0, -1, -1)))
+    let (next, _out) = settle(d, var run)
+    next
 
 // The window bound in force, in bytes.
 //
@@ -193,7 +229,7 @@ pub fn with_window_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
 //     println("${zstddec.window_limit_of(zstddec.decoder())}")   // 8388608
 // ```
 pub fn window_limit_of(d: ZstDecoder) -> Int
-    todo("zstd-nv.zstddec.window_limit_of")
+    d.window_limit
 
 // Cap how much content this decoder will produce.
 //
@@ -214,7 +250,12 @@ pub fn window_limit_of(d: ZstDecoder) -> Int
 //     println("${zstddec.limit_of(d)}")                     // 1048576
 // ```
 pub fn with_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
-    todo("zstd-nv.zstddec.with_limit")
+    var run = open_run(d, bytes.zeros(0))
+    run.limit = cap
+    if cap < 0
+        run.limit = -1
+    let (next, _out) = settle(d, var run)
+    next
 
 // The output bound in force, or `-1` for unbounded.
 //
@@ -225,7 +266,7 @@ pub fn with_limit(d: ZstDecoder, cap: Int) -> ZstDecoder
 //     println("${zstddec.limit_of(zstddec.decoder())}")     // -1
 // ```
 pub fn limit_of(d: ZstDecoder) -> Int
-    todo("zstd-nv.zstddec.limit_of")
+    d.limit
 
 // Refuse bytes after the end of the last frame.
 //
@@ -244,7 +285,10 @@ pub fn limit_of(d: ZstDecoder) -> Int
 //     // 0
 // ```
 pub fn with_strict(d: ZstDecoder) -> ZstDecoder
-    todo("zstd-nv.zstddec.with_strict")
+    var run = open_run(d, bytes.zeros(0))
+    run.strict = true
+    let (next, _out) = settle(d, var run)
+    next
 
 // Supply the dictionary a frame may name.
 //
@@ -270,7 +314,10 @@ pub fn with_strict(d: ZstDecoder) -> ZstDecoder
 //     println("${zstddec.total_out(d)}")                    // 0
 // ```
 pub fn with_dictionary(d: ZstDecoder, dict: ZstDict) -> ZstDecoder
-    todo("zstd-nv.zstddec.with_dictionary")
+    var run = open_run(d, bytes.zeros(0))
+    run.dictionary = Some(dict)
+    let (next, _out) = settle(d, var run)
+    next
 
 // Feed the next chunk; get back the decoder to feed the chunk after it,
 // and every content byte those bytes produced.
@@ -298,7 +345,11 @@ pub fn with_dictionary(d: ZstDecoder, dict: ZstDict) -> ZstDecoder
 //     println("${bytes.len(out)}")                          // 0
 // ```
 pub fn feed(d: ZstDecoder, chunk: Bytes) -> (ZstDecoder, Bytes)
-    todo("zstd-nv.zstddec.feed")
+    if d.failure != None
+        return (d, bytes.zeros(0))
+    var run = open_run(d, chunk)
+    drain(var run)
+    settle(d, var run)
 
 // End of stream: whatever the last frame released, and the verdict.
 //
@@ -322,7 +373,12 @@ pub fn feed(d: ZstDecoder, chunk: Bytes) -> (ZstDecoder, Bytes)
 //         Err(_) => println("truncated")
 // ```
 pub fn finish(d: ZstDecoder) -> Result<Bytes, ZstFault>
-    todo("zstd-nv.zstddec.finish")
+    if let Some(f) = d.failure
+        return Err(f)
+    if d.state != STATE_FRAME or bytes.len(d.pending) > 0
+        return Err(zstderror.fault(ZstTruncatedFrame,
+                                   zstderror.here(d.frames, d.block, d.consumed)))
+    Ok(bytes.zeros(0))
 
 // The sticky failure this decoder is carrying, or `None`.
 //
@@ -341,7 +397,7 @@ pub fn finish(d: ZstDecoder) -> Result<Bytes, ZstFault>
 //         None    => println("fine")                        // this one
 // ```
 pub fn error(d: ZstDecoder) -> ?ZstFault
-    todo("zstd-nv.zstddec.error")
+    d.failure
 
 // Whether the decoder is between frames, with nothing half-read.
 //
@@ -357,7 +413,7 @@ pub fn error(d: ZstDecoder) -> ?ZstFault
 //     println("${zstddec.is_done(zstddec.decoder())}")      // true
 // ```
 pub fn is_done(d: ZstDecoder) -> Bool
-    todo("zstd-nv.zstddec.is_done")
+    d.failure == None and d.state == STATE_FRAME and bytes.len(d.pending) == 0
 
 // Compressed bytes consumed so far, across every `feed`.
 //
@@ -372,7 +428,7 @@ pub fn is_done(d: ZstDecoder) -> Bool
 //     println("${zstddec.total_in(zstddec.decoder())}")     // 0
 // ```
 pub fn total_in(d: ZstDecoder) -> Int
-    todo("zstd-nv.zstddec.total_in")
+    d.consumed
 
 // Content bytes produced so far, across every `feed`.
 //
@@ -383,7 +439,7 @@ pub fn total_in(d: ZstDecoder) -> Int
 //     println("${zstddec.total_out(zstddec.decoder())}")    // 0
 // ```
 pub fn total_out(d: ZstDecoder) -> Int
-    todo("zstd-nv.zstddec.total_out")
+    d.produced
 
 // How many frames have been finished, skippable ones included.
 //
@@ -394,7 +450,7 @@ pub fn total_out(d: ZstDecoder) -> Int
 //     println("${zstddec.frames_done(zstddec.decoder())}")  // 0
 // ```
 pub fn frames_done(d: ZstDecoder) -> Int
-    todo("zstd-nv.zstddec.frames_done")
+    d.frames
 
 // The header of the frame being decoded, or `None` between frames.
 //
@@ -411,7 +467,7 @@ pub fn frames_done(d: ZstDecoder) -> Int
 //         None    => println("not yet")                     // this one
 // ```
 pub fn frame_header(d: ZstDecoder) -> ?ZstFrameHeader
-    todo("zstd-nv.zstddec.frame_header")
+    d.frame
 
 // The last skippable frame this decoder passed over, or `None`.
 //
@@ -430,7 +486,7 @@ pub fn frame_header(d: ZstDecoder) -> ?ZstFrameHeader
 //         None    => println("none yet")                    // this one
 // ```
 pub fn last_skippable(d: ZstDecoder) -> ?ZstSkippable
-    todo("zstd-nv.zstddec.last_skippable")
+    d.skipped
 
 // Decompress a whole buffer, checks and all.
 //
@@ -453,7 +509,10 @@ pub fn last_skippable(d: ZstDecoder) -> ?ZstSkippable
 //         Err(_) => println("not a Zstandard frame")
 // ```
 pub fn decompress(data: Bytes) -> Result<Bytes, ZstFault>
-    todo("zstd-nv.zstddec.decompress")
+    let (next, out) = feed(decoder(), data)
+    match finish(next)
+        Ok(_)  => Ok(out)
+        Err(f) => Err(f)
 
 // The content size a buffer's first frame declares, without decoding
 // it.
@@ -475,7 +534,7 @@ pub fn decompress(data: Bytes) -> Result<Bytes, ZstFault>
 //         Err(_) => println("not a frame")                  // this one
 // ```
 pub fn declared_size(data: Bytes) -> Result<Int, ZstFault>
-    todo("zstd-nv.zstddec.declared_size")
+    Ok(zstdframe.parse_header(data, 0)!.content_size)
 
 // Parse a buffer's first frame header, without decoding anything.
 //
@@ -495,7 +554,7 @@ pub fn declared_size(data: Bytes) -> Result<Int, ZstFault>
 //         Err(_) => println("not one")                      // this one
 // ```
 pub fn frame_header_of(data: Bytes) -> Result<ZstFrameHeader, ZstFault>
-    todo("zstd-nv.zstddec.frame_header_of")
+    zstdframe.parse_header(data, 0)
 
 // Decompress a whole stream, and be charged exactly what the stream
 // costs.
@@ -536,4 +595,344 @@ pub fn frame_header_of(data: Bytes) -> Result<ZstFrameHeader, ZstFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, ZstFault> [e]
-    todo("zstd-nv.zstddec.read_all")
+    var d = decoder()
+    var parts: [Bytes] = []
+    var reading = true
+    while reading
+        match src.read(65536)
+            Ok(chunk)  =>
+                if bytes.len(chunk) == 0
+                    reading = false
+                else
+                    let (next, out) = feed(d, chunk)
+                    d = next
+                    list.push(parts, bytes.clone(out))
+                    if let Some(f) = d.failure
+                        return Err(f)
+            Err(cause) =>
+                return Err(zstderror.fault(ZstSourceFailed(cause),
+                                           zstderror.here(d.frames, d.block, d.consumed)))
+    match finish(d)
+        Ok(_)  => Ok(bytes.concat(parts))
+        Err(f) => Err(f)
+
+const STATE_FRAME = 0
+const STATE_BLOCK = 1
+const STATE_CHECK = 2
+
+// The decoder while a `feed` is running: the same state with every
+// field writable, the input being walked, and the output collected.
+struct Run
+    src: Bytes
+    var pos: Int
+    var base: Int
+    var state: Int
+    var window: ZstWindow
+    var frame: ?ZstFrameHeader
+    var frames: Int
+    var skipped: ?ZstSkippable
+    var produced: Int
+    var window_limit: Int
+    var limit: Int
+    var strict: Bool
+    var dictionary: ?ZstDict
+    var failure: ?ZstFault
+    var block: Int
+    var frame_out: Int
+    var check: ZstXxh64
+    var huffman: ?ZstHufTable
+    var tables: ZstSeqTables
+    var history: ZstOffsetHistory
+    var missing: Int
+    var standard: Int
+    var outs: [Bytes]
+
+fn open_run(d: ZstDecoder, chunk: Bytes) -> Run
+    var src = bytes.clone(chunk)
+    if bytes.len(d.pending) > 0
+        src = bytes.concat([d.pending, chunk])
+    Run { src: src, pos: 0, base: d.consumed, state: d.state, window: d.window,
+          frame: d.frame, frames: d.frames, skipped: d.skipped, produced: d.produced,
+          window_limit: d.window_limit, limit: d.limit, strict: d.strict,
+          dictionary: d.dictionary, failure: d.failure, block: d.block,
+          frame_out: d.frame_out, check: d.check, huffman: d.huffman, tables: d.tables,
+          history: d.history, missing: d.missing, standard: d.standard, outs: [] }
+
+fn settle(d: ZstDecoder, var c: Run) -> (ZstDecoder, Bytes)
+    var pending = bytes.zeros(0)
+    if c.failure == None
+        pending = bytes.slice(c.src, c.pos, bytes.len(c.src))
+    let next = ZstDecoder { state: c.state, window: c.window, frame: c.frame,
+                            frames: c.frames, skipped: c.skipped, consumed: c.base + c.pos,
+                            produced: c.produced, window_limit: c.window_limit,
+                            limit: c.limit, strict: c.strict, dictionary: c.dictionary,
+                            failure: c.failure, pending: pending, block: c.block,
+                            frame_out: c.frame_out, check: c.check, huffman: c.huffman,
+                            tables: c.tables, history: c.history, missing: c.missing,
+                            standard: c.standard }
+    (next, bytes.concat(c.outs))
+
+fn drain(var c: Run)
+    var running = true
+    while running
+        if c.failure != None
+            running = false
+        else
+            running = step(var c)
+
+fn step(var c: Run) -> Bool
+    if c.state == STATE_FRAME
+        return step_frame(var c)
+    if c.state == STATE_BLOCK
+        return step_block(var c)
+    step_check(var c)
+
+fn avail(c: Run) -> Int
+    bytes.len(c.src) - c.pos
+
+// Record a fault at the current position and stop.
+fn fail(var c: Run, kind: ZstFaultKind) -> Bool
+    var block = -1
+    if c.state != STATE_FRAME
+        block = c.block
+    c.failure = Some(zstderror.fault(kind, zstderror.here(c.frames, block, c.base + c.pos)))
+    false
+
+// Record a fault a lower module raised, with the position filled in.
+fn fail_with(var c: Run, f: ZstFault) -> Bool
+    fail(var c, f.kind)
+
+fn step_frame(var c: Run) -> Bool
+    let n = avail(c)
+    if c.strict and c.standard > 0
+        if n > 0
+            return fail(var c, ZstTrailingBytes)
+        return false
+    if n < 4
+        return false
+    let magic = bytes.u32_le_at(c.src, c.pos) ?? 0
+    match zstdframe.frame_kind(magic)
+        None =>
+            fail(var c, ZstBadMagic)
+        Some(ZstSkippableFrame) =>
+            if n < 8
+                return false
+            let total = zstdframe.skippable_length(bytes.u32_le_at(c.src, c.pos + 4) ?? 0)
+            if n < total
+                return false
+            c.skipped = Some(ZstSkippable { tag: zstdframe.skippable_tag(magic),
+                                            content: bytes.slice(c.src, c.pos + 8, c.pos + total) })
+            c.pos = c.pos + total
+            c.frames = c.frames + 1
+            true
+        Some(ZstStandardFrame) =>
+            start_frame(var c)
+
+fn start_frame(var c: Run) -> Bool
+    let n = avail(c)
+    if n < 5
+        return false
+    let need = zstdframe.header_length(bytes.byte_at(c.src, c.pos + 4) ?? 0)
+    if need < 0
+        c.pos = c.pos + 4
+        return fail(var c, ZstReservedBitSet)
+    if n < need
+        return false
+    match zstdframe.parse_header(c.src, c.pos)
+        Err(f) => fail_with(var c, f)
+        Ok(h)  =>
+            if h.window_size > c.window_limit
+                return fail(var c, ZstWindowTooLarge(h.window_size, c.window_limit))
+            enter_frame(var c, h)
+            c.pos = c.pos + need
+            true
+
+// Set up everything a frame decodes against: the window, with a
+// dictionary's content in front of it, and the entropy state.
+fn enter_frame(var c: Run, h: ZstFrameHeader)
+    var size = h.window_size
+    if h.content_size >= 0 and h.content_size < size
+        size = h.content_size
+    var dict: ?ZstDict = None
+    c.missing = -1
+    if let Some(d) = c.dictionary
+        if h.dictionary_id == 0 or h.dictionary_id == d.id
+            dict = Some(d)
+    if dict == None and h.dictionary_id != 0
+        c.missing = h.dictionary_id
+    c.huffman = None
+    c.tables = zstdfse.start_tables()
+    c.history = zstdseq.start_history()
+    c.window = zstdseq.window(size)
+    if let Some(d) = dict
+        c.window = zstdseq.window_of(d.content, size + zstddict.content_length(d))
+        c.huffman = d.literals
+        c.history = d.history
+        if let Some(t) = d.sequences
+            c.tables = t
+    c.frame = Some(h)
+    c.block = 0
+    c.frame_out = 0
+    c.check = zstdxxh.start(0)
+    c.state = STATE_BLOCK
+
+fn step_block(var c: Run) -> Bool
+    if avail(c) < 3
+        return false
+    let head = (bytes.u16_le_at(c.src, c.pos) ?? 0) + ((bytes.byte_at(c.src, c.pos + 2) ?? 0) << 16)
+    match zstdframe.parse_block_header(head)
+        Err(f) => fail_with(var c, f)
+        Ok(b)  =>
+            var window_size = 0
+            var has_checksum = false
+            if let Some(fh) = c.frame
+                window_size = fh.window_size
+                has_checksum = fh.has_checksum
+            let allowed = min_int(window_size, zstdframe.max_block_size())
+            if b.size > allowed
+                return fail(var c, ZstBlockTooLarge(b.size, allowed))
+            var need = b.size
+            if b.kind == ZstRleBlock
+                need = 1
+            if avail(c) < 3 + need
+                return false
+            let body = bytes.slice(c.src, c.pos + 3, c.pos + 3 + need)
+            var out = bytes.zeros(0)
+            match b.kind
+                ZstRawBlock        =>
+                    match zstdseq.emit_literals(var c.window, body, 0, need)
+                        Ok(e)  => out = bytes.clone(e.out)
+                        Err(f) => return fail_with(var c, f)
+                ZstRleBlock        =>
+                    var fill = bytes.zeros(b.size)
+                    bytes.fill(fill, 0, b.size, bytes.byte_at(body, 0) ?? 0)
+                    match zstdseq.emit_literals(var c.window, fill, 0, b.size)
+                        Ok(e)  => out = bytes.clone(e.out)
+                        Err(f) => return fail_with(var c, f)
+                ZstCompressedBlock =>
+                    match decode_block(var c, body, allowed)
+                        Ok(o)  => out = bytes.clone(o)
+                        Err(f) => return fail_with(var c, f)
+                ZstReservedBlock   =>
+                    return fail(var c, ZstReservedBlockType)
+            let made = bytes.len(out)
+            if c.limit >= 0 and c.produced + made > c.limit
+                return fail(var c, ZstBadParameter(c.limit))
+            if has_checksum
+                c.check = zstdxxh.feed(c.check, out)
+            c.frame_out = c.frame_out + made
+            c.produced = c.produced + made
+            c.block = c.block + 1
+            list.push(c.outs, out)
+            c.pos = c.pos + 3 + need
+            if b.is_last
+                if has_checksum
+                    c.state = STATE_CHECK
+                else
+                    return end_frame(var c)
+            true
+
+fn step_check(var c: Run) -> Bool
+    if avail(c) < zstdframe.checksum_bytes()
+        return false
+    let found = bytes.u32_le_at(c.src, c.pos) ?? 0
+    let computed = zstdxxh.truncate32(zstdxxh.finish(c.check))
+    if found != computed
+        return fail(var c, ZstChecksumMismatch(found, computed))
+    c.pos = c.pos + zstdframe.checksum_bytes()
+    end_frame(var c)
+
+// The frame's last byte is consumed: compare its size with the header's
+// and return to the state between frames.
+fn end_frame(var c: Run) -> Bool
+    if let Some(fh) = c.frame
+        if fh.content_size >= 0 and fh.content_size != c.frame_out
+            return fail(var c, ZstContentSizeMismatch(fh.content_size, c.frame_out))
+    c.frames = c.frames + 1
+    c.standard = c.standard + 1
+    c.frame = None
+    c.state = STATE_FRAME
+    true
+
+fn min_int(a: Int, b: Int) -> Int
+    if a < b
+        return a
+    b
+
+fn max_int(a: Int, b: Int) -> Int
+    if a > b
+        return a
+    b
+
+// Decode a compressed block: its literals, its sequence tables and
+// sequences, and the execution of them against the window.
+fn decode_block(var c: Run, body: Bytes, allowed: Int) -> Result<Bytes, ZstFault>
+    if c.missing >= 0
+        return Err(zstderror.fault(ZstDictionaryMissing(c.missing), zstderror.here(0, -1, -1)))
+    let head = zstdlit.parse_header(body, 0)!
+    let payload = head.compressed_size
+    let lits = zstdlit.decode(head, body, head.header_bytes, c.huffman)!
+    c.huffman = lits.table
+    var pos = head.header_bytes + payload
+    let counted = zstdfse.sequence_count(body, pos)!
+    pos = pos + counted.field_bytes
+    var w = c.window
+    if counted.count == 0
+        if pos != bytes.len(body)
+            return Err(bad_block())
+        let e = zstdseq.emit_literals(var w, lits.data, 0, bytes.len(lits.data))!
+        c.window = e.window
+        return Ok(bytes.clone(e.out))
+    if pos >= bytes.len(body)
+        return Err(bad_block())
+    let modes = zstdfse.modes_of(bytes.byte_at(body, pos) ?? 0)!
+    pos = pos + 1
+    let chosen = [modes.literal_lengths, modes.offsets, modes.match_lengths]
+    var tables = c.tables
+    var index = 0
+    for stream in zstdfse.table_order()
+        let mode = chosen[index]
+        index = index + 1
+        match zstdfse.table_for(mode, stream, tables)!
+            Some(t) =>
+                tables = zstdfse.with_table(tables, t)
+            None    =>
+                if mode == ZstRleMode
+                    if pos >= bytes.len(body)
+                        return Err(bad_block())
+                    let symbol = bytes.byte_at(body, pos) ?? 0
+                    pos = pos + 1
+                    tables = zstdfse.with_table(tables, zstdfse.rle_table(stream, symbol))
+                else
+                    if pos >= bytes.len(body)
+                        return Err(bad_block())
+                    let reader = bitstream.reader(bytes.slice(body, pos, bytes.len(body)), BitsLsbFirst)
+                    let got = zstdfse.read_table_description(reader, stream)!
+                    tables = zstdfse.with_table(tables, got.table)
+                    pos = pos + bitstream.bit_pos(got.rest) / 8
+    c.tables = tables
+    let seqs = zstdseq.decode_sequences(tables, c.history, body, pos, bytes.len(body) - pos,
+                                        counted.count)!
+    c.history = seqs.history
+    var sum_ll = 0
+    var sum_ml = 0
+    for s in seqs.items
+        sum_ll = sum_ll + s.literals_length
+        sum_ml = sum_ml + s.match_length
+    let total = sum_ml + max_int(sum_ll, bytes.len(lits.data))
+    if total > allowed
+        return Err(zstderror.fault(ZstBlockTooLarge(total, allowed), zstderror.here(0, -1, -1)))
+    var parts: [Bytes] = []
+    var at = 0
+    for s in seqs.items
+        let e = zstdseq.execute(var w, s, lits.data, at)!
+        w = e.window
+        at = e.literals_at
+        list.push(parts, bytes.clone(e.out))
+    let rest = zstdseq.emit_literals(var w, lits.data, at, bytes.len(lits.data) - at)!
+    c.window = rest.window
+    list.push(parts, bytes.clone(rest.out))
+    Ok(bytes.concat(parts))
+
+fn bad_block() -> ZstFault
+    zstderror.fault(ZstBadBitstream("block"), zstderror.here(0, -1, -1))

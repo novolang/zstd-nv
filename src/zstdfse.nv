@@ -72,7 +72,10 @@ pub enum ZstSeqStream
 //     println("${zstdfse.stream_name(ZstMatchLengthStream)}")   // match-lengths
 // ```
 pub fn stream_name(s: ZstSeqStream) -> Str
-    todo("zstd-nv.zstdfse.stream_name")
+    match s
+        ZstLiteralLengthStream => "literal-lengths"
+        ZstOffsetStream        => "offsets"
+        ZstMatchLengthStream   => "match-lengths"
 
 // Where a stream's table for this block comes from.
 //
@@ -113,7 +116,11 @@ pub enum ZstFseMode
 //     println("${zstdfse.mode_name(ZstPredefinedMode)}")    // predefined
 // ```
 pub fn mode_name(m: ZstFseMode) -> Str
-    todo("zstd-nv.zstdfse.mode_name")
+    match m
+        ZstPredefinedMode    => "predefined"
+        ZstRleMode           => "rle"
+        ZstFseCompressedMode => "fse-compressed"
+        ZstRepeatMode        => "repeat"
 
 // The three modes a `Symbol_Compression_Modes` byte declares.
 //
@@ -134,7 +141,11 @@ pub fn mode_name(m: ZstFseMode) -> Str
 //         Err(_) => println("reserved bits set")
 // ```
 pub fn modes_of(byte: Int) -> Result<ZstSeqModes, ZstFault>
-    todo("zstd-nv.zstdfse.modes_of")
+    if (byte & 3) != 0
+        return Err(zstderror.fault(ZstReservedBitSet, zstderror.here(0, -1, -1)))
+    Ok(ZstSeqModes { literal_lengths: mode_from((byte >> 6) & 3),
+                     offsets: mode_from((byte >> 4) & 3),
+                     match_lengths: mode_from((byte >> 2) & 3) })
 
 // The three modes, named.
 //
@@ -170,7 +181,7 @@ pub struct ZstSeqModes
 //     println("${list.len(zstdfse.table_order())}")         // 3
 // ```
 pub fn table_order() -> [ZstSeqStream]
-    todo("zstd-nv.zstdfse.table_order")
+    [ZstLiteralLengthStream, ZstOffsetStream, ZstMatchLengthStream]
 
 // A decoding table: the walk, flattened.
 //
@@ -220,7 +231,13 @@ pub struct ZstFseTable
 //     println("${zstdfse.predefined(ZstLiteralLengthStream).accuracy_log}")   // 6
 // ```
 pub fn predefined(s: ZstSeqStream) -> ZstFseTable
-    todo("zstd-nv.zstdfse.predefined")
+    match s
+        ZstLiteralLengthStream =>
+            built(s, 6, [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1])
+        ZstOffsetStream        =>
+            built(s, 5, [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1])
+        ZstMatchLengthStream   =>
+            built(s, 6, [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1])
 
 // A one-state table naming one symbol, for `ZstRleMode`.
 //
@@ -233,7 +250,7 @@ pub fn predefined(s: ZstSeqStream) -> ZstFseTable
 //     println("${zstdfse.rle_table(ZstMatchLengthStream, 4).accuracy_log}")   // 0
 // ```
 pub fn rle_table(s: ZstSeqStream, symbol: Int) -> ZstFseTable
-    todo("zstd-nv.zstdfse.rle_table")
+    ZstFseTable { stream: s, accuracy_log: 0, symbols: [symbol], bits: [0], baselines: [0] }
 
 // **Read an FSE table description from the forward bit stream.**
 //
@@ -266,7 +283,7 @@ pub fn rle_table(s: ZstSeqStream, symbol: Int) -> ZstFseTable
 //         Err(_) => println("not one")                      // this one
 // ```
 pub fn read_table_description(r: BitReader, s: ZstSeqStream) -> Result<ZstFseRead, ZstFault>
-    todo("zstd-nv.zstdfse.read_table_description")
+    read_bounded(r, s, max_accuracy_log(s), max_symbol(s))
 
 // A table description that was read: the table, and where the reader
 // ended up.
@@ -309,7 +326,7 @@ pub struct ZstFseRead
 //         Err(_) => println("counts do not sum")            // this one
 // ```
 pub fn build(s: ZstSeqStream, accuracy_log: Int, counts: [Int]) -> Result<ZstFseTable, ZstFault>
-    todo("zstd-nv.zstdfse.build")
+    build_bounded(s, accuracy_log, counts, max_accuracy_log(s), max_symbol(s))
 
 // The largest accuracy log this stream permits: 9, 8, 9.
 //
@@ -324,7 +341,9 @@ pub fn build(s: ZstSeqStream, accuracy_log: Int, counts: [Int]) -> Result<ZstFse
 //     println("${zstdfse.max_accuracy_log(ZstOffsetStream)}")   // 8
 // ```
 pub fn max_accuracy_log(s: ZstSeqStream) -> Int
-    todo("zstd-nv.zstdfse.max_accuracy_log")
+    match s
+        ZstOffsetStream => 8
+        _               => 9
 
 // The largest symbol this stream's alphabet has: 35, 31, 52.
 //
@@ -335,7 +354,10 @@ pub fn max_accuracy_log(s: ZstSeqStream) -> Int
 //     println("${zstdfse.max_symbol(ZstLiteralLengthStream)}")  // 35
 // ```
 pub fn max_symbol(s: ZstSeqStream) -> Int
-    todo("zstd-nv.zstdfse.max_symbol")
+    match s
+        ZstLiteralLengthStream => 35
+        ZstOffsetStream        => 31
+        ZstMatchLengthStream   => 52
 
 // How many states a table has: `1 << accuracy_log`.
 //
@@ -346,7 +368,7 @@ pub fn max_symbol(s: ZstSeqStream) -> Int
 //     println("${zstdfse.state_count(zstdfse.predefined(ZstOffsetStream))}")   // 32
 // ```
 pub fn state_count(t: ZstFseTable) -> Int
-    todo("zstd-nv.zstdfse.state_count")
+    1 << t.accuracy_log
 
 // One step of the walk: the symbol this state names, and what the
 // next state costs.
@@ -365,7 +387,10 @@ pub fn state_count(t: ZstFseTable) -> Int
 //         None    => println("no such state")
 // ```
 pub fn step(t: ZstFseTable, state: Int) -> ?ZstFseStep
-    todo("zstd-nv.zstdfse.step")
+    if state < 0 or state >= list.len(t.symbols)
+        return None
+    Some(ZstFseStep { symbol: t.symbols[state], bits: t.bits[state],
+                      baseline: t.baselines[state] })
 
 // What a state names and what the transition out of it costs.
 //
@@ -421,7 +446,10 @@ pub struct ZstSeqTables
 //     println("${zstdfse.start_tables().established}")      // false
 // ```
 pub fn start_tables() -> ZstSeqTables
-    todo("zstd-nv.zstdfse.start_tables")
+    ZstSeqTables { literal_lengths: predefined(ZstLiteralLengthStream),
+                   offsets: predefined(ZstOffsetStream),
+                   match_lengths: predefined(ZstMatchLengthStream),
+                   established: false }
 
 // The table a mode selects, given what came before.
 //
@@ -446,7 +474,16 @@ pub fn start_tables() -> ZstSeqTables
 // ```
 pub fn table_for(m: ZstFseMode, s: ZstSeqStream,
                  prev: ZstSeqTables) -> Result<?ZstFseTable, ZstFault>
-    todo("zstd-nv.zstdfse.table_for")
+    match m
+        ZstPredefinedMode    => Ok(Some(predefined(s)))
+        ZstRepeatMode        =>
+            if not prev.established
+                return Err(zstderror.fault(ZstNoPreviousFseTable, zstderror.here(0, -1, -1)))
+            match s
+                ZstLiteralLengthStream => Ok(Some(prev.literal_lengths))
+                ZstOffsetStream        => Ok(Some(prev.offsets))
+                ZstMatchLengthStream   => Ok(Some(prev.match_lengths))
+        _                    => Ok(None)
 
 // The three tables with one stream's table replaced.
 //
@@ -461,7 +498,16 @@ pub fn table_for(m: ZstFseMode, s: ZstSeqStream,
 //     println("${zstdfse.with_table(zstdfse.start_tables(), t).established}")   // true
 // ```
 pub fn with_table(prev: ZstSeqTables, t: ZstFseTable) -> ZstSeqTables
-    todo("zstd-nv.zstdfse.with_table")
+    match t.stream
+        ZstLiteralLengthStream =>
+            ZstSeqTables { literal_lengths: t, offsets: prev.offsets,
+                           match_lengths: prev.match_lengths, established: true }
+        ZstOffsetStream        =>
+            ZstSeqTables { literal_lengths: prev.literal_lengths, offsets: t,
+                           match_lengths: prev.match_lengths, established: true }
+        ZstMatchLengthStream   =>
+            ZstSeqTables { literal_lengths: prev.literal_lengths, offsets: prev.offsets,
+                           match_lengths: t, established: true }
 
 // How many sequences a block declares, and how many bytes said so.
 //
@@ -482,7 +528,20 @@ pub fn with_table(prev: ZstSeqTables, t: ZstFseTable) -> ZstSeqTables
 //         Err(_) => println("truncated")
 // ```
 pub fn sequence_count(src: Bytes, at: Int) -> Result<ZstSeqCount, ZstFault>
-    todo("zstd-nv.zstdfse.sequence_count")
+    let n = bytes.len(src)
+    if at >= n
+        return Err(truncated())
+    let first = bytes.byte_at(src, at) ?? 0
+    if first < 128
+        return Ok(ZstSeqCount { count: first, field_bytes: 1 })
+    if first < 255
+        if at + 2 > n
+            return Err(truncated())
+        let second = bytes.byte_at(src, at + 1) ?? 0
+        return Ok(ZstSeqCount { count: ((first - 128) << 8) + second, field_bytes: 2 })
+    if at + 3 > n
+        return Err(truncated())
+    Ok(ZstSeqCount { count: (bytes.u16_le_at(src, at + 1) ?? 0) + 0x7F00, field_bytes: 3 })
 
 // A sequence count and the width of the field that carried it.
 //
@@ -500,3 +559,156 @@ pub struct ZstSeqCount
     count: Int
     // How many bytes the field occupied: 1, 2 or 3.
     field_bytes: Int
+
+fn truncated() -> ZstFault
+    zstderror.fault(ZstTruncatedFrame, zstderror.here(0, -1, -1))
+
+fn mode_from(bits: Int) -> ZstFseMode
+    if bits == 0
+        return ZstPredefinedMode
+    if bits == 1
+        return ZstRleMode
+    if bits == 2
+        return ZstFseCompressedMode
+    ZstRepeatMode
+
+// The table a fixed distribution builds. The counts are the format's own
+// and always sum to the table size, so the build cannot be refused.
+fn built(s: ZstSeqStream, accuracy_log: Int, counts: [Int]) -> ZstFseTable
+    match build(s, accuracy_log, counts)
+        Ok(t)  => t
+        Err(_) => rle_table(s, 0)
+
+// Read an accuracy log and normalised counts with the bounds the caller
+// names. `read_table_description` is this with the stream's own bounds;
+// the Huffman weights' description is this with an accuracy log of at
+// most 6 and an alphabet of 12. The stream only labels the table.
+//
+// The description is padded to a byte, so the reader answered is
+// aligned to the byte after it.
+pub fn read_bounded(r: BitReader, s: ZstSeqStream, max_log: Int,
+                    max_sym: Int) -> Result<ZstFseRead, ZstFault>
+    var rd = r
+    let head = bits_of(rd, 4)!
+    rd = head.reader
+    let accuracy_log = 5 + head.value
+    if accuracy_log > max_log
+        return Err(zstderror.fault(ZstAccuracyLogTooLarge(accuracy_log, max_log),
+                                   zstderror.here(0, -1, -1)))
+    let size = 1 << accuracy_log
+    var remaining = size + 1
+    var threshold = size
+    var width = accuracy_log + 1
+    var counts: [Int] = []
+    var after_zero = false
+    while remaining > 1 and list.len(counts) <= max_sym
+        if after_zero
+            var more = true
+            while more
+                let flag = bits_of(rd, 2)!
+                rd = flag.reader
+                var k = 0
+                while k < flag.value
+                    list.push(counts, 0)
+                    k = k + 1
+                more = flag.value == 3
+            after_zero = false
+            if list.len(counts) > max_sym
+                return Err(bad_sum(size - remaining + 1, size))
+        let room = (2 * threshold - 1) - remaining
+        var low = 0
+        match bitstream.peek(rd, width - 1)
+            Ok(v)  => low = v
+            Err(_) => return Err(truncated())
+        var value = 0
+        if low < room
+            let got = bits_of(rd, width - 1)!
+            rd = got.reader
+            value = got.value
+        else
+            let got = bits_of(rd, width)!
+            rd = got.reader
+            value = got.value
+            if value >= threshold
+                value = value - room
+        let count = value - 1
+        if count < 0
+            remaining = remaining + count
+        else
+            remaining = remaining - count
+        list.push(counts, count)
+        after_zero = count == 0
+        while remaining < threshold and threshold > 1
+            width = width - 1
+            threshold = threshold >> 1
+    if remaining != 1
+        return Err(bad_sum(size - remaining + 1, size))
+    let table = build_bounded(s, accuracy_log, counts, max_log, max_sym)!
+    Ok(ZstFseRead { table: table, rest: bitstream.align(rd) })
+
+fn bad_sum(sum: Int, expected: Int) -> ZstFault
+    zstderror.fault(ZstBadNormalizedCounts(sum, expected), zstderror.here(0, -1, -1))
+
+fn bits_of(r: BitReader, n: Int) -> Result<BitRead, ZstFault>
+    match bitstream.read(r, n)
+        Ok(got) => Ok(got)
+        Err(_)  => Err(truncated())
+
+// Build a decoding table from normalised counts with the bounds the
+// caller names; `build` is this with the stream's own.
+pub fn build_bounded(s: ZstSeqStream, accuracy_log: Int, counts: [Int], max_log: Int,
+                     max_sym: Int) -> Result<ZstFseTable, ZstFault>
+    if accuracy_log > max_log
+        return Err(zstderror.fault(ZstAccuracyLogTooLarge(accuracy_log, max_log),
+                                   zstderror.here(0, -1, -1)))
+    if accuracy_log < 0
+        return Err(zstderror.fault(ZstBadParameter(accuracy_log), zstderror.here(0, -1, -1)))
+    let size = 1 << accuracy_log
+    var sum = 0
+    for c in counts
+        if c < -1
+            return Err(bad_sum(sum, size))
+        if c == -1
+            sum = sum + 1
+        else
+            sum = sum + c
+    if sum != size or list.len(counts) > max_sym + 1
+        return Err(bad_sum(sum, size))
+    var symbols: [Int] = list.zeros(size)
+    var next: [Int] = list.zeros(list.len(counts))
+    var high = size - 1
+    var sym = 0
+    for c in counts
+        if c == -1
+            symbols[high] = sym
+            high = high - 1
+            next[sym] = 1
+        else
+            next[sym] = c
+        sym = sym + 1
+    let step = (size >> 1) + (size >> 3) + 3
+    let mask = size - 1
+    var position = 0
+    sym = 0
+    for c in counts
+        var k = 0
+        while k < c
+            symbols[position] = sym
+            position = (position + step) & mask
+            while position > high
+                position = (position + step) & mask
+            k = k + 1
+        sym = sym + 1
+    if position != 0
+        return Err(bad_sum(sum, size))
+    var width_bits: [Int] = list.zeros(size)
+    var baselines: [Int] = list.zeros(size)
+    for state in 0..size
+        let sy = symbols[state]
+        let ns = next[sy]
+        next[sy] = ns + 1
+        let nb = accuracy_log - (bits.bit_len(ns) - 1)
+        width_bits[state] = nb
+        baselines[state] = (ns << nb) - size
+    Ok(ZstFseTable { stream: s, accuracy_log: accuracy_log, symbols: symbols,
+                     bits: width_bits, baselines: baselines })

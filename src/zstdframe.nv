@@ -62,7 +62,9 @@ pub enum ZstFrameKind
 //     println("${zstdframe.kind_name(ZstSkippableFrame)}")  // skippable
 // ```
 pub fn kind_name(k: ZstFrameKind) -> Str
-    todo("zstd-nv.zstdframe.kind_name")
+    match k
+        ZstStandardFrame  => "zstandard"
+        ZstSkippableFrame => "skippable"
 
 // The Zstandard frame magic, `0xFD2FB528`.
 //
@@ -73,7 +75,7 @@ pub fn kind_name(k: ZstFrameKind) -> Str
 //     println("${zstdframe.magic()}")                       // 4247762216
 // ```
 pub fn magic() -> Int
-    todo("zstd-nv.zstdframe.magic")
+    0xFD2FB528
 
 // The base of the sixteen skippable magic numbers, `0x184D2A50`.
 //
@@ -88,7 +90,7 @@ pub fn magic() -> Int
 //     println("${zstdframe.skippable_magic_base()}")        // 407710288
 // ```
 pub fn skippable_magic_base() -> Int
-    todo("zstd-nv.zstdframe.skippable_magic_base")
+    0x184D2A50
 
 // Which kind a magic number begins, or `None` for neither.
 //
@@ -104,7 +106,11 @@ pub fn skippable_magic_base() -> Int
 //         None    => println("not Zstandard")
 // ```
 pub fn frame_kind(magic_le: Int) -> ?ZstFrameKind
-    todo("zstd-nv.zstdframe.frame_kind")
+    if magic_le == 0xFD2FB528
+        return Some(ZstStandardFrame)
+    if (magic_le & 0xFFFFFFF0) == 0x184D2A50
+        return Some(ZstSkippableFrame)
+    None
 
 // The four-bit tag in a skippable frame's magic, `0 ..= 15`.
 //
@@ -120,7 +126,9 @@ pub fn frame_kind(magic_le: Int) -> ?ZstFrameKind
 //     println("${zstdframe.skippable_tag(407710302)}")      // 14
 // ```
 pub fn skippable_tag(magic_le: Int) -> Int
-    todo("zstd-nv.zstdframe.skippable_tag")
+    if (magic_le & 0xFFFFFFF0) == 0x184D2A50
+        return magic_le & 15
+    -1
 
 // A parsed frame header.
 //
@@ -179,7 +187,8 @@ pub struct ZstFrameHeader
 //     println("${zstdframe.empty_header().content_size}")   // -1
 // ```
 pub fn empty_header() -> ZstFrameHeader
-    todo("zstd-nv.zstdframe.empty_header")
+    ZstFrameHeader { window_size: 0, content_size: -1, dictionary_id: 0,
+                     single_segment: false, has_checksum: false, header_bytes: 0 }
 
 // How many bytes the header occupies, from its descriptor byte alone.
 //
@@ -199,7 +208,12 @@ pub fn empty_header() -> ZstFrameHeader
 //     println("${zstdframe.header_length(0)}")              // 6
 // ```
 pub fn header_length(descriptor: Int) -> Int
-    todo("zstd-nv.zstdframe.header_length")
+    if (descriptor & 8) != 0
+        return -1
+    let single = (descriptor >> 5) & 1
+    let fcs_flag = descriptor >> 6
+    let dict_bytes = dict_field_bytes(descriptor & 3)
+    5 + (1 - single) + dict_bytes + content_field_bytes(fcs_flag, single)
 
 // Parse a frame header out of bytes that contain a whole one.
 //
@@ -222,7 +236,53 @@ pub fn header_length(descriptor: Int) -> Int
 //         Err(_) => println("not Zstandard")                // this one
 // ```
 pub fn parse_header(src: Bytes, at: Int) -> Result<ZstFrameHeader, ZstFault>
-    todo("zstd-nv.zstdframe.parse_header")
+    let n = bytes.len(src)
+    if at + 4 > n
+        return Err(truncated(at))
+    if (bytes.u32_le_at(src, at) ?? 0) != 0xFD2FB528
+        return Err(zstderror.fault(ZstBadMagic, zstderror.here(0, -1, at)))
+    if at + 5 > n
+        return Err(truncated(at))
+    let descriptor = bytes.byte_at(src, at + 4) ?? 0
+    let total = header_length(descriptor)
+    if total < 0
+        return Err(zstderror.fault(ZstReservedBitSet, zstderror.here(0, -1, at + 4)))
+    if at + total > n
+        return Err(truncated(at))
+    let single = ((descriptor >> 5) & 1) == 1
+    var p = at + 5
+    var window = 0
+    if not single
+        window = window_size_of(bytes.byte_at(src, p) ?? 0)
+        p = p + 1
+    let dict_bytes = dict_field_bytes(descriptor & 3)
+    var dict_id = 0
+    if dict_bytes == 1
+        dict_id = bytes.byte_at(src, p) ?? 0
+    if dict_bytes == 2
+        dict_id = bytes.u16_le_at(src, p) ?? 0
+    if dict_bytes == 4
+        dict_id = bytes.u32_le_at(src, p) ?? 0
+    p = p + dict_bytes
+    var single_bit = 0
+    if single
+        single_bit = 1
+    let content_bytes = content_field_bytes(descriptor >> 6, single_bit)
+    var content = -1
+    if content_bytes == 1
+        content = bytes.byte_at(src, p) ?? 0
+    if content_bytes == 2
+        content = (bytes.u16_le_at(src, p) ?? 0) + 256
+    if content_bytes == 4
+        content = bytes.u32_le_at(src, p) ?? 0
+    if content_bytes == 8
+        content = bytes.u64_le_at(src, p) ?? 0
+    if single
+        window = content
+    Ok(ZstFrameHeader { window_size: window, content_size: content,
+                        dictionary_id: dict_id, single_segment: single,
+                        has_checksum: (descriptor & 4) != 0,
+                        header_bytes: total })
 
 // The window size a `Window_Descriptor` byte asks for.
 //
@@ -239,7 +299,10 @@ pub fn parse_header(src: Bytes, at: Int) -> Result<ZstFrameHeader, ZstFault>
 //     println("${zstdframe.window_size_of(0)}")             // 1024
 // ```
 pub fn window_size_of(descriptor: Int) -> Int
-    todo("zstd-nv.zstdframe.window_size_of")
+    let exponent = (descriptor >> 3) & 31
+    let mantissa = descriptor & 7
+    let base = 1 << (10 + exponent)
+    base + (base / 8) * mantissa
 
 // The smallest window the format permits: 1 KiB.
 //
@@ -250,7 +313,7 @@ pub fn window_size_of(descriptor: Int) -> Int
 //     println("${zstdframe.min_window()}")                  // 1024
 // ```
 pub fn min_window() -> Int
-    todo("zstd-nv.zstdframe.min_window")
+    1024
 
 // The window every conforming decoder is expected to manage: 8 MiB.
 //
@@ -267,7 +330,7 @@ pub fn min_window() -> Int
 //     println("${zstdframe.default_window_limit()}")        // 8388608
 // ```
 pub fn default_window_limit() -> Int
-    todo("zstd-nv.zstdframe.default_window_limit")
+    8388608
 
 // What kind of block a block header describes.
 //
@@ -302,7 +365,11 @@ pub enum ZstBlockKind
 //     println("${zstdframe.block_kind_name(ZstRleBlock)}")  // rle
 // ```
 pub fn block_kind_name(k: ZstBlockKind) -> Str
-    todo("zstd-nv.zstdframe.block_kind_name")
+    match k
+        ZstRawBlock        => "raw"
+        ZstRleBlock        => "rle"
+        ZstCompressedBlock => "compressed"
+        ZstReservedBlock   => "reserved"
 
 // A block header: three bytes, read as one little-endian number.
 //
@@ -345,7 +412,16 @@ pub struct ZstBlockHeader
 //         Err(_) => println("reserved")
 // ```
 pub fn parse_block_header(three_bytes_le: Int) -> Result<ZstBlockHeader, ZstFault>
-    todo("zstd-nv.zstdframe.parse_block_header")
+    let kind_bits = (three_bytes_le >> 1) & 3
+    if kind_bits == 3
+        return Err(zstderror.fault(ZstReservedBlockType, zstderror.here(0, -1, -1)))
+    var kind = ZstRawBlock
+    if kind_bits == 1
+        kind = ZstRleBlock
+    if kind_bits == 2
+        kind = ZstCompressedBlock
+    Ok(ZstBlockHeader { is_last: (three_bytes_le & 1) == 1, kind: kind,
+                        size: (three_bytes_le >> 3) & 0x1FFFFF })
 
 // The largest block any frame may contain: 128 KiB.
 //
@@ -361,7 +437,7 @@ pub fn parse_block_header(three_bytes_le: Int) -> Result<ZstBlockHeader, ZstFaul
 //     println("${zstdframe.max_block_size()}")              // 131072
 // ```
 pub fn max_block_size() -> Int
-    todo("zstd-nv.zstdframe.max_block_size")
+    131072
 
 // The size of the trailing `Content_Checksum`, in bytes: 4.
 //
@@ -377,7 +453,7 @@ pub fn max_block_size() -> Int
 //     println("${zstdframe.checksum_bytes()}")              // 4
 // ```
 pub fn checksum_bytes() -> Int
-    todo("zstd-nv.zstdframe.checksum_bytes")
+    4
 
 // The length of a skippable frame, magic and size field included.
 //
@@ -394,4 +470,24 @@ pub fn checksum_bytes() -> Int
 //     println("${zstdframe.skippable_length(24)}")          // 32
 // ```
 pub fn skippable_length(size_field: Int) -> Int
-    todo("zstd-nv.zstdframe.skippable_length")
+    size_field + 8
+
+// How many bytes the Dictionary_ID field takes for its two-bit flag.
+fn dict_field_bytes(flag: Int) -> Int
+    if flag == 3
+        return 4
+    flag
+
+// How many bytes the Frame_Content_Size field takes: a flag of zero
+// means one byte for a single-segment frame and none otherwise.
+fn content_field_bytes(flag: Int, single: Int) -> Int
+    if flag == 0
+        return single
+    if flag == 1
+        return 2
+    if flag == 2
+        return 4
+    8
+
+fn truncated(at: Int) -> ZstFault
+    zstderror.fault(ZstTruncatedFrame, zstderror.here(0, -1, at))

@@ -54,4 +54,4 @@ novo        = ">= 0.21.1"
 # the README's "What bitstream-nv still owes this package" section is
 # the record, and no second bit reader is declared here in the
 # meantime.
-bitstream-nv = "^0.0.1"
+bitstream-nv = "^0.1.0"

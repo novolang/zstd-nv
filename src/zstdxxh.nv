@@ -74,7 +74,11 @@ pub struct ZstXxh64
 //     println("${zstdxxh.start(0).seed}")                   // 0
 // ```
 pub fn start(seed: Int) -> ZstXxh64
-    todo("zstd-nv.zstdxxh.start")
+    ZstXxh64 { v1: int.wrapping_add(int.wrapping_add(seed, PRIME1), PRIME2),
+               v2: int.wrapping_add(seed, PRIME2),
+               v3: seed,
+               v4: int.wrapping_sub(seed, PRIME1),
+               tail: bytes.zeros(0), total: 0, seed: seed }
 
 // Fold a chunk in; get back the state to fold the next one into.
 //
@@ -93,7 +97,25 @@ pub fn start(seed: Int) -> ZstXxh64
 //     println("${h.total}")                                 // 3
 // ```
 pub fn feed(h: ZstXxh64, chunk: Bytes) -> ZstXxh64
-    todo("zstd-nv.zstdxxh.feed")
+    let n = bytes.len(chunk)
+    if n == 0
+        return h
+    let buf = bytes.concat([h.tail, chunk])
+    let blen = bytes.len(buf)
+    var v1 = h.v1
+    var v2 = h.v2
+    var v3 = h.v3
+    var v4 = h.v4
+    var at = 0
+    while at + 32 <= blen
+        v1 = lane(v1, bytes.u64_le_at(buf, at) ?? 0)
+        v2 = lane(v2, bytes.u64_le_at(buf, at + 8) ?? 0)
+        v3 = lane(v3, bytes.u64_le_at(buf, at + 16) ?? 0)
+        v4 = lane(v4, bytes.u64_le_at(buf, at + 24) ?? 0)
+        at = at + 32
+    ZstXxh64 { v1: v1, v2: v2, v3: v3, v4: v4,
+               tail: bytes.slice(buf, at, blen),
+               total: h.total + n, seed: h.seed }
 
 // Close the hash and answer the 64-bit value.
 //
@@ -108,7 +130,34 @@ pub fn feed(h: ZstXxh64, chunk: Bytes) -> ZstXxh64
 //     println("${zstdxxh.finish(zstdxxh.start(0)) != 0}")   // true
 // ```
 pub fn finish(h: ZstXxh64) -> Int
-    todo("zstd-nv.zstdxxh.finish")
+    var acc = int.wrapping_add(h.seed, PRIME5)
+    if h.total >= 32
+        acc = int.wrapping_add(
+            int.wrapping_add(bits.rotate_left(h.v1, 1), bits.rotate_left(h.v2, 7)),
+            int.wrapping_add(bits.rotate_left(h.v3, 12), bits.rotate_left(h.v4, 18)))
+        acc = merge(acc, h.v1)
+        acc = merge(acc, h.v2)
+        acc = merge(acc, h.v3)
+        acc = merge(acc, h.v4)
+    acc = int.wrapping_add(acc, h.total)
+    let t = h.tail
+    let tlen = bytes.len(t)
+    var at = 0
+    while at + 8 <= tlen
+        let k = lane(0, bytes.u64_le_at(t, at) ?? 0)
+        acc = int.wrapping_add(int.wrapping_mul(bits.rotate_left(acc ^ k, 27), PRIME1), PRIME4)
+        at = at + 8
+    if at + 4 <= tlen
+        let k = int.wrapping_mul(bytes.u32_le_at(t, at) ?? 0, PRIME1)
+        acc = int.wrapping_add(int.wrapping_mul(bits.rotate_left(acc ^ k, 23), PRIME2), PRIME3)
+        at = at + 4
+    while at < tlen
+        let k = int.wrapping_mul(bytes.byte_at(t, at) ?? 0, PRIME5)
+        acc = int.wrapping_mul(bits.rotate_left(acc ^ k, 11), PRIME1)
+        at = at + 1
+    acc = int.wrapping_mul(acc ^ (acc >>> 33), PRIME2)
+    acc = int.wrapping_mul(acc ^ (acc >>> 29), PRIME3)
+    acc ^ (acc >>> 32)
 
 // The whole hash of a whole buffer, seed 0.
 //
@@ -124,7 +173,7 @@ pub fn finish(h: ZstXxh64) -> Int
 //     println("${zstdxxh.hash(bytes.from_str("")) != 0}")   // true
 // ```
 pub fn hash(data: Bytes) -> Int
-    todo("zstd-nv.zstdxxh.hash")
+    finish(feed(start(0), data))
 
 // The low 32 bits of a 64-bit hash, as the frame trailer stores them.
 //
@@ -139,7 +188,7 @@ pub fn hash(data: Bytes) -> Int
 //     println("${zstdxxh.truncate32(4294967296)}")          // 0
 // ```
 pub fn truncate32(h: Int) -> Int
-    todo("zstd-nv.zstdxxh.truncate32")
+    h & 0xFFFFFFFF
 
 // A 64-bit hash printed as the unsigned decimal `xxhsum` prints.
 //
@@ -155,7 +204,11 @@ pub fn truncate32(h: Int) -> Int
 //     println(zstdxxh.as_unsigned_text(-1))                 // 18446744073709551615
 // ```
 pub fn as_unsigned_text(h: Int) -> Str
-    todo("zstd-nv.zstdxxh.as_unsigned_text")
+    if h >= 0
+        return "${h}"
+    let q = (h >>> 1) / 5
+    let r = int.wrapping_sub(h, int.wrapping_mul(q, 10))
+    "${q}${r}"
 
 // The number of bytes in one XXH64 stripe: 32.
 //
@@ -170,4 +223,17 @@ pub fn as_unsigned_text(h: Int) -> Str
 //     println("${zstdxxh.stripe_bytes()}")                  // 32
 // ```
 pub fn stripe_bytes() -> Int
-    todo("zstd-nv.zstdxxh.stripe_bytes")
+    32
+
+const PRIME1 = -7046029288634856825
+const PRIME2 = -4417276706812531889
+const PRIME3 = 1609587929392839161
+const PRIME4 = -8796714831421723037
+const PRIME5 = 2870177450012600261
+
+// One accumulator round: fold eight input bytes into a lane.
+fn lane(acc: Int, input: Int) -> Int
+    int.wrapping_mul(bits.rotate_left(int.wrapping_add(acc, int.wrapping_mul(input, PRIME2)), 31), PRIME1)
+
+fn merge(acc: Int, v: Int) -> Int
+    int.wrapping_add(int.wrapping_mul(acc ^ lane(0, v), PRIME1), PRIME4)

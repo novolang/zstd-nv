@@ -37,6 +37,7 @@ use zstdseq
 use zstderror
 use zstdfse
 use zstdlit
+use bitstream
 
 // A dictionary, parsed.
 //
@@ -74,7 +75,7 @@ pub struct ZstDict
 //     println("${zstddict.magic()}")                        // 3962610743
 // ```
 pub fn magic() -> Int
-    todo("zstd-nv.zstddict.magic")
+    0xEC30A437
 
 // A dictionary that is only content.
 //
@@ -90,7 +91,8 @@ pub fn magic() -> Int
 //     println("${zstddict.raw_content(bytes.zeros(8)).formatted}")   // false
 // ```
 pub fn raw_content(content: Bytes) -> ZstDict
-    todo("zstd-nv.zstddict.raw_content")
+    ZstDict { id: 0, content: content, literals: None, sequences: None,
+              history: zstdseq.start_history(), formatted: false }
 
 // Parse a dictionary buffer, of either kind.
 //
@@ -111,7 +113,38 @@ pub fn raw_content(content: Bytes) -> ZstDict
 //         Err(_) => println("truncated tables")
 // ```
 pub fn parse(src: Bytes) -> Result<ZstDict, ZstFault>
-    todo("zstd-nv.zstddict.parse")
+    let n = bytes.len(src)
+    if n < 4 or (bytes.u32_le_at(src, 0) ?? 0) != magic()
+        return Ok(raw_content(src))
+    if n < 8
+        return Err(bad_dictionary())
+    let id = bytes.u32_le_at(src, 4) ?? 0
+    var pos = 8
+    let tree = unwrap(zstdlit.read_tree(src, pos))!
+    let table = unwrap(zstdlit.build_tree(tree.weights))!
+    pos = pos + tree.description_bytes
+    var tables = zstdfse.start_tables()
+    for stream in [ZstOffsetStream, ZstMatchLengthStream, ZstLiteralLengthStream]
+        if pos >= n
+            return Err(bad_dictionary())
+        let reader = bitstream.reader(bytes.slice(src, pos, n), BitsLsbFirst)
+        let got = unwrap(zstdfse.read_table_description(reader, stream))!
+        tables = zstdfse.with_table(tables, got.table)
+        pos = pos + bitstream.bit_pos(got.rest) / 8
+    if pos + 12 > n
+        return Err(bad_dictionary())
+    let first = bytes.u32_le_at(src, pos) ?? 0
+    let second = bytes.u32_le_at(src, pos + 4) ?? 0
+    let third = bytes.u32_le_at(src, pos + 8) ?? 0
+    pos = pos + 12
+    let reach = n - pos
+    for rep in [first, second, third]
+        if rep < 1 or rep > reach
+            return Err(bad_dictionary())
+    Ok(ZstDict { id: id, content: bytes.slice(src, pos, n), literals: Some(table),
+                 sequences: Some(tables),
+                 history: ZstOffsetHistory { first: first, second: second, third: third },
+                 formatted: true })
 
 // The identifier a dictionary buffer declares, without parsing it.
 //
@@ -128,7 +161,9 @@ pub fn parse(src: Bytes) -> Result<ZstDict, ZstFault>
 //     println("${zstddict.id_of(bytes.zeros(8))}")          // 0
 // ```
 pub fn id_of(src: Bytes) -> Int
-    todo("zstd-nv.zstddict.id_of")
+    if bytes.len(src) < 8 or (bytes.u32_le_at(src, 0) ?? 0) != magic()
+        return 0
+    bytes.u32_le_at(src, 4) ?? 0
 
 // Whether a dictionary carries entropy tables.
 //
@@ -146,7 +181,7 @@ pub fn id_of(src: Bytes) -> Int
 //     // false
 // ```
 pub fn is_formatted(d: ZstDict) -> Bool
-    todo("zstd-nv.zstddict.is_formatted")
+    d.formatted
 
 // How many bytes of history this dictionary contributes.
 //
@@ -164,4 +199,13 @@ pub fn is_formatted(d: ZstDict) -> Bool
 //     // 64
 // ```
 pub fn content_length(d: ZstDict) -> Int
-    todo("zstd-nv.zstddict.content_length")
+    bytes.len(d.content)
+
+fn bad_dictionary() -> ZstFault
+    zstderror.fault(ZstBadDictionary, zstderror.here(0, -1, -1))
+
+// Any fault inside the tables of a dictionary is the dictionary's.
+fn unwrap<T>(r: Result<T, ZstFault>) -> Result<T, ZstFault>
+    match r
+        Ok(v)  => Ok(v)
+        Err(_) => Err(bad_dictionary())

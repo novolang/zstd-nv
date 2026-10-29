@@ -46,6 +46,9 @@
 //     println("${zstdlit.kind_name(ZstRawLiterals)}")       // raw
 // ```
 use zstderror
+use zstdfse
+use zstdrev
+use bitstream
 
 pub enum ZstLiteralsKind
     // Type 0: the section's bytes are the literals, uncompressed.
@@ -70,7 +73,11 @@ pub enum ZstLiteralsKind
 //     println("${zstdlit.kind_name(ZstTreelessLiterals)}")  // treeless
 // ```
 pub fn kind_name(k: ZstLiteralsKind) -> Str
-    todo("zstd-nv.zstdlit.kind_name")
+    match k
+        ZstRawLiterals        => "raw"
+        ZstRleLiterals        => "rle"
+        ZstCompressedLiterals => "compressed"
+        ZstTreelessLiterals   => "treeless"
 
 // A parsed literals section header.
 //
@@ -110,7 +117,8 @@ pub struct ZstLiteralsHeader
 //     println("${zstdlit.empty_header().regenerated_size}") // 0
 // ```
 pub fn empty_header() -> ZstLiteralsHeader
-    todo("zstd-nv.zstdlit.empty_header")
+    ZstLiteralsHeader { kind: ZstRawLiterals, regenerated_size: 0, compressed_size: 0,
+                        stream_count: 1, header_bytes: 1 }
 
 // How many bytes the header occupies, from its first byte alone.
 //
@@ -125,7 +133,16 @@ pub fn empty_header() -> ZstLiteralsHeader
 //     println("${zstdlit.header_length(0)}")                // 1
 // ```
 pub fn header_length(first_byte: Int) -> Int
-    todo("zstd-nv.zstdlit.header_length")
+    let size_format = (first_byte >> 2) & 3
+    if (first_byte & 3) < 2
+        if size_format == 1
+            return 2
+        if size_format == 3
+            return 3
+        return 1
+    if size_format == 0 or size_format == 1
+        return 3
+    size_format + 2
 
 // Parse a literals section header out of bytes that contain a whole
 // one.
@@ -144,7 +161,51 @@ pub fn header_length(first_byte: Int) -> Int
 //         Err(_) => println("truncated")
 // ```
 pub fn parse_header(src: Bytes, at: Int) -> Result<ZstLiteralsHeader, ZstFault>
-    todo("zstd-nv.zstdlit.parse_header")
+    if at >= bytes.len(src)
+        return Err(truncated())
+    let first = bytes.byte_at(src, at) ?? 0
+    let length = header_length(first)
+    if at + length > bytes.len(src)
+        return Err(truncated())
+    let type_bits = first & 3
+    let size_format = (first >> 2) & 3
+    var value = 0
+    for i in 0..length
+        value = value | ((bytes.byte_at(src, at + i) ?? 0) << (8 * i))
+    if type_bits < 2
+        var regenerated = first >> 3
+        if size_format == 1
+            regenerated = value >> 4
+        if size_format == 3
+            regenerated = value >> 4
+        if regenerated > max_literals()
+            return Err(bad_header())
+        var kind = ZstRawLiterals
+        var compressed = regenerated
+        if type_bits == 1
+            kind = ZstRleLiterals
+            compressed = 1
+        return Ok(ZstLiteralsHeader { kind: kind, regenerated_size: regenerated,
+                                      compressed_size: compressed, stream_count: 1,
+                                      header_bytes: length })
+    var width = 10
+    if size_format == 2
+        width = 14
+    if size_format == 3
+        width = 18
+    let mask = (1 << width) - 1
+    let regenerated = (value >> 4) & mask
+    if regenerated > max_literals()
+        return Err(bad_header())
+    var streams = 4
+    if size_format == 0
+        streams = 1
+    var kind = ZstCompressedLiterals
+    if type_bits == 3
+        kind = ZstTreelessLiterals
+    Ok(ZstLiteralsHeader { kind: kind, regenerated_size: regenerated,
+                           compressed_size: (value >> (4 + width)) & mask,
+                           stream_count: streams, header_bytes: length })
 
 // The most literals one block may produce: 128 KiB.
 //
@@ -158,7 +219,7 @@ pub fn parse_header(src: Bytes, at: Int) -> Result<ZstLiteralsHeader, ZstFault>
 //     println("${zstdlit.max_literals()}")                  // 131072
 // ```
 pub fn max_literals() -> Int
-    todo("zstd-nv.zstdlit.max_literals")
+    131072
 
 // The longest Huffman code the literals alphabet permits: 11 bits.
 //
@@ -173,7 +234,7 @@ pub fn max_literals() -> Int
 //     println("${zstdlit.max_code_length()}")               // 11
 // ```
 pub fn max_code_length() -> Int
-    todo("zstd-nv.zstdlit.max_code_length")
+    11
 
 // The bytes a four-stream section spends on its jump table: 6.
 //
@@ -187,7 +248,7 @@ pub fn max_code_length() -> Int
 //     println("${zstdlit.jump_table_bytes()}")              // 6
 // ```
 pub fn jump_table_bytes() -> Int
-    todo("zstd-nv.zstdlit.jump_table_bytes")
+    6
 
 // The weights a Huffman tree description carries, one per symbol.
 //
@@ -227,7 +288,16 @@ pub struct ZstHufWeights
 //     println("${zstdlit.weights_of([2, 2, 2, 1, 1]).max_length}")   // 3
 // ```
 pub fn weights_of(weights: [Int]) -> ZstHufWeights
-    todo("zstd-nv.zstdlit.weights_of")
+    var total = 0
+    for w in weights
+        if w > 0 and w < 40
+            total = total + (1 << (w - 1))
+    var longest = 0
+    if total > 0
+        longest = bits.bit_len(total)
+        if (total & (total - 1)) == 0
+            longest = longest - 1
+    ZstHufWeights { weights: weights, max_length: longest }
 
 // Read a Huffman tree description.
 //
@@ -251,7 +321,44 @@ pub fn weights_of(weights: [Int]) -> ZstHufWeights
 //         Err(_) => println("not a tree")                   // this one
 // ```
 pub fn read_tree(src: Bytes, at: Int) -> Result<ZstHufRead, ZstFault>
-    todo("zstd-nv.zstdlit.read_tree")
+    let n = bytes.len(src)
+    if at >= n
+        return Err(truncated())
+    let header = bytes.byte_at(src, at) ?? 0
+    var weights: [Int] = []
+    var used = 1
+    if header >= 128
+        let count = header - 127
+        used = 1 + (count + 1) / 2
+        if at + used > n
+            return Err(bad_tree(0))
+        for i in 0..count
+            let b = bytes.byte_at(src, at + 1 + i / 2) ?? 0
+            if i % 2 == 0
+                list.push(weights, b >> 4)
+            else
+                list.push(weights, b & 15)
+    else
+        if header == 0 or at + 1 + header > n
+            return Err(bad_tree(0))
+        used = 1 + header
+        weights = compressed_weights(bytes.slice(src, at + 1, at + used))!
+    var partial = 0
+    var index = 0
+    for w in weights
+        if w > max_code_length()
+            return Err(bad_tree(index))
+        if w > 0
+            partial = partial + (1 << (w - 1))
+        index = index + 1
+    if partial == 0 or list.len(weights) > 255
+        return Err(bad_tree(0))
+    let depth = bits.bit_len(partial)
+    let rest = (1 << depth) - partial
+    if depth > max_code_length() or (rest & (rest - 1)) != 0
+        return Err(bad_tree(list.len(weights)))
+    list.push(weights, bits.bit_len(rest))
+    Ok(ZstHufRead { weights: weights_of(weights), description_bytes: used })
 
 // A tree description that was read.
 //
@@ -310,7 +417,32 @@ pub struct ZstHufTable
 //         Err(_) => println("incomplete")                   // this one
 // ```
 pub fn build_tree(w: ZstHufWeights) -> Result<ZstHufTable, ZstFault>
-    todo("zstd-nv.zstdlit.build_tree")
+    let n = list.len(w.weights)
+    let depth = w.max_length
+    if depth < 1 or depth > max_code_length() or n > 256
+        return Err(bad_tree(0))
+    var total = 0
+    var index = 0
+    for wt in w.weights
+        if wt > 0
+            total = total + (1 << (wt - 1))
+        if total > (1 << depth)
+            return Err(bad_tree(index))
+        index = index + 1
+    if total != (1 << depth)
+        return Err(bad_tree(n))
+    var symbols: [Int] = list.zeros(1 << depth)
+    var lengths: [Int] = list.zeros(1 << depth)
+    var at = 0
+    for weight in 1..(depth + 1)
+        for symbol in 0..n
+            if w.weights[symbol] == weight
+                let run = 1 << (weight - 1)
+                for k in 0..run
+                    symbols[at + k] = symbol
+                    lengths[at + k] = depth + 1 - weight
+                at = at + run
+    Ok(ZstHufTable { table_log: depth, symbols: symbols, lengths: lengths })
 
 // What a literals section decoded to, and the tree to carry forward.
 //
@@ -354,4 +486,122 @@ pub struct ZstLiterals
 // ```
 pub fn decode(h: ZstLiteralsHeader, src: Bytes, at: Int,
               carried: ?ZstHufTable) -> Result<ZstLiterals, ZstFault>
-    todo("zstd-nv.zstdlit.decode")
+    let n = bytes.len(src)
+    let size = h.regenerated_size
+    match h.kind
+        ZstRawLiterals =>
+            if at + size > n
+                return Err(bad_header())
+            Ok(ZstLiterals { data: bytes.slice(src, at, at + size), table: carried })
+        ZstRleLiterals =>
+            if at + 1 > n
+                return Err(bad_header())
+            var data = bytes.zeros(size)
+            bytes.fill(data, 0, size, bytes.byte_at(src, at) ?? 0)
+            Ok(ZstLiterals { data: data, table: carried })
+        _ =>
+            let end = at + h.compressed_size
+            if end > n
+                return Err(bad_header())
+            var table: ZstHufTable = empty_table()
+            var start = at
+            if h.kind == ZstCompressedLiterals
+                let tree = read_tree(bytes.slice(src, at, end), 0)!
+                table = build_tree(tree.weights)!
+                start = at + tree.description_bytes
+            else
+                match carried
+                    Some(t) => table = t
+                    None    =>
+                        return Err(zstderror.fault(ZstNoPreviousHuffmanTable,
+                                                   zstderror.here(0, -1, -1)))
+            var data = bytes.zeros(size)
+            if h.stream_count == 1
+                decode_stream(table, src, start, end, size, var data, 0)!
+            else
+                let jump = jump_table_bytes()
+                if end - start < jump
+                    return Err(bad_header())
+                let s1 = bytes.u16_le_at(src, start) ?? 0
+                let s2 = bytes.u16_le_at(src, start + 2) ?? 0
+                let s3 = bytes.u16_le_at(src, start + 4) ?? 0
+                let first = start + jump
+                let s4 = end - first - s1 - s2 - s3
+                let segment = (size + 3) / 4
+                let last = size - 3 * segment
+                if s4 < 0 or last < 0
+                    return Err(bad_header())
+                decode_stream(table, src, first, first + s1, segment, var data, 0)!
+                decode_stream(table, src, first + s1, first + s1 + s2, segment, var data, segment)!
+                decode_stream(table, src, first + s1 + s2, first + s1 + s2 + s3, segment, var data, 2 * segment)!
+                decode_stream(table, src, first + s1 + s2 + s3, end, last, var data, 3 * segment)!
+            Ok(ZstLiterals { data: data, table: Some(table) })
+
+fn truncated() -> ZstFault
+    zstderror.fault(ZstTruncatedFrame, zstderror.here(0, -1, -1))
+
+fn bad_header() -> ZstFault
+    zstderror.fault(ZstBadLiteralsHeader, zstderror.here(0, -1, -1))
+
+fn bad_tree(symbol: Int) -> ZstFault
+    zstderror.fault(ZstBadHuffmanTable(symbol), zstderror.here(0, -1, -1))
+
+fn bad_stream() -> ZstFault
+    zstderror.fault(ZstBadBitstream("literals"), zstderror.here(0, -1, -1))
+
+fn empty_table() -> ZstHufTable
+    ZstHufTable { table_log: 0, symbols: [], lengths: [] }
+
+// Decode `count` symbols of one backward Huffman stream into `out` at
+// `base`. The stream must be used up exactly.
+fn decode_stream(t: ZstHufTable, src: Bytes, lo: Int, hi: Int, count: Int,
+                 var out: Bytes, base: Int) -> Result<Bool, ZstFault>
+    var p = zstdrev.start(src, lo, hi)
+    if p < 0
+        return Err(bad_stream())
+    for k in 0..count
+        let index = zstdrev.peek(src, lo, p, t.table_log)
+        bytes.set_u8(out, base + k, t.symbols[index])
+        p = p - t.lengths[index]
+    if p != 0
+        return Err(bad_stream())
+    Ok(true)
+
+// The weights of a tree description that is FSE-compressed: a table
+// description read forward, then two interleaved states over a backward
+// stream. The last weight is not stored; the caller derives it.
+fn compressed_weights(desc: Bytes) -> Result<[Int], ZstFault>
+    let r = bitstream.reader(desc, BitsLsbFirst)
+    let got = zstdfse.read_bounded(r, ZstLiteralLengthStream, 6, 11)!
+    let first = bitstream.bit_pos(got.rest) / 8
+    let end = bytes.len(desc)
+    var p = zstdrev.start(desc, first, end)
+    if p < 0
+        return Err(bad_stream())
+    let t = got.table
+    let depth = t.accuracy_log
+    var s1 = zstdrev.peek(desc, first, p, depth)
+    p = p - depth
+    var s2 = zstdrev.peek(desc, first, p, depth)
+    p = p - depth
+    var out: [Int] = []
+    var running = true
+    while running
+        list.push(out, t.symbols[s1])
+        let b1 = t.bits[s1]
+        s1 = t.baselines[s1] + zstdrev.peek(desc, first, p, b1)
+        p = p - b1
+        if p < 0
+            list.push(out, t.symbols[s2])
+            running = false
+        else
+            list.push(out, t.symbols[s2])
+            let b2 = t.bits[s2]
+            s2 = t.baselines[s2] + zstdrev.peek(desc, first, p, b2)
+            p = p - b2
+            if p < 0
+                list.push(out, t.symbols[s1])
+                running = false
+        if list.len(out) > 256
+            return Err(bad_tree(255))
+    Ok(out)

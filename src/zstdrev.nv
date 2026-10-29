@@ -1,0 +1,61 @@
+// zstdrev.nv — reading a backward bit stream.
+//
+// The literals' Huffman streams, the sequences' FSE streams and the
+// weights' FSE stream of RFC 8878 are written back to front: the encoder
+// puts a one-bit after the last data bit, pads the byte with zeros, and
+// the decoder starts at that one-bit and reads toward the first byte. The
+// bit-reader package reads forward only, so this module reads the
+// backward form. A stream is a byte range of a buffer, and a position in
+// it is a plain `Int`: the number of data bits still unread.
+//
+// ```novo
+// use zstdrev
+// use std.bytes
+//
+// fn main() [io]
+//     let p = zstdrev.start(bytes.from_byte_list([0xA5, 0x0B]), 0, 2)
+//     println("${p}")                                       // 11
+//     println("${zstdrev.peek(bytes.from_byte_list([0xA5, 0x0B]), 0, p, 3)}")   // 3
+// ```
+
+// The position of a stream's first unread bit: the count of data bits
+// below the closing one-bit of the last byte of `src[lo, hi)`. Answers
+// `-1` for an empty range and for a last byte of zero, which has no
+// closing one-bit.
+pub fn start(src: Bytes, lo: Int, hi: Int) -> Int
+    if hi <= lo
+        return -1
+    let last = bytes.byte_at(src, hi - 1) ?? 0
+    if last == 0
+        return -1
+    (hi - 1 - lo) * 8 + bits.bit_len(last) - 1
+
+// The `n` data bits just below position `p`, as an integer whose most
+// significant bit is the bit nearest `p`. `n` is at most 56. Bits below
+// the start of the stream read as zero, which is what lets a Huffman
+// lookup look ahead of the last code, and a stream that was read that
+// far is caught by the caller finding a position below zero.
+//
+// ```novo
+// use zstdrev
+// use std.bytes
+//
+// fn main() [io]
+//     println("${zstdrev.peek(bytes.from_byte_list([0xFF]), 0, 4, 8)}")   // 240
+// ```
+pub fn peek(src: Bytes, lo: Int, p: Int, n: Int) -> Int
+    if n == 0 or p <= 0
+        return 0
+    let low = p - n
+    if low < 0
+        return peek(src, lo, p, p) << (0 - low)
+    let first = lo + (low >> 3)
+    let shift = low & 7
+    var acc = 0
+    var have = 0
+    var i = 0
+    while have < n + shift
+        acc = acc | ((bytes.byte_at(src, first + i) ?? 0) << have)
+        have = have + 8
+        i = i + 1
+    (acc >>> shift) & ((1 << n) - 1)

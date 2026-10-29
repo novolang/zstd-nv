@@ -299,10 +299,14 @@ fn test_a_table_description_is_the_one_forward_bit_stream() [io]
     test.case("§ 4.1.1's description is read low bits first, like DEFLATE's")
     // The one place bitstream-nv appears in this package's surface, and
     // the reason the dependency is a real one.
-    let r = bitstream.reader(bytes.zeros(4), BitsLsbFirst)
+    let r = bitstream.reader(bytes.zeros(40), BitsLsbFirst)
     match zstdfse.read_table_description(r, ZstOffsetStream)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f.kind == ZstBadNormalizedCounts(0, 32))
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            // 32 symbols of "less than one" fill a 32-state table.
+            test.assert(d.table.accuracy_log == 5)
+            test.assert(d.table.symbols[0] == 31)
+            test.assert(bitstream.bit_pos(d.rest) == 120)
 
     test.case("an empty source cannot carry even the accuracy log")
     let empty = bitstream.reader(bytes.zeros(0), BitsLsbFirst)
@@ -322,11 +326,11 @@ fn test_a_block_s_sequences_come_back_with_their_offsets_resolved() [io]
             test.assert(d.history.second == 4)
             test.assert(d.history.third == 8)
 
-    test.case("a section that claims sequences it has no bits for is truncated")
+    test.case("a section that claims sequences it has no bits for has no closing bit")
     match zstdseq.decode_sequences(zstdfse.start_tables(), zstdseq.start_history(),
                                    bytes.zeros(0), 0, 0, 4)
         Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+        Err(f) => test.assert(f.kind == ZstBadBitstream("sequences"))
 
 @test
 fn test_a_sequence_count_is_one_two_or_three_bytes() [io]
@@ -416,7 +420,8 @@ fn test_a_literals_section_says_how_many_bytes_it_makes() [io]
         Err(_) => test.assert(false)
         Ok(t)  =>
             test.assert(t.description_bytes == 2)
-            test.assert(t.weights.max_length == 1)
+            test.assert(t.weights.max_length == 2)
+            test.assert(t.weights.weights == [1, 1, 2])
 
     test.case("a treeless section with nothing to reach back to is refused")
     let h = ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 0,

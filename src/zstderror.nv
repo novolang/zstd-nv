@@ -71,7 +71,7 @@ pub struct ZstWhere
 //     println("${zstderror.here(1, -1, 64).frame}")         // 1
 // ```
 pub fn here(frame: Int, block: Int, offset: Int) -> ZstWhere
-    todo("zstd-nv.zstderror.here")
+    ZstWhere { frame: frame, block: block, offset: offset }
 
 // Why a frame could not be decoded.
 //
@@ -192,6 +192,11 @@ pub enum ZstFaultKind
     // than sending a reader to search for it.  The encoder's scope in
     // the README is the list of what is behind this today.
     ZstUnsupported(section: Str)
+    // A backward bit stream, in the literals or the sequences, whose
+    // closing one-bit is missing or whose bits were not all consumed
+    // by exactly the symbols the section declares.  `section` names
+    // which stream it was.
+    ZstBadBitstream(section: Str)
 
 // A fault: what was wrong, and where.
 //
@@ -218,7 +223,7 @@ pub struct ZstFault
 //     println("${zstderror.kind_name(f.kind)}")             // bad-magic
 // ```
 pub fn fault(kind: ZstFaultKind, at: ZstWhere) -> ZstFault
-    todo("zstd-nv.zstderror.fault")
+    ZstFault { kind: kind, at: at }
 
 // The kind's stable name, for a message or a log line.
 //
@@ -233,7 +238,31 @@ pub fn fault(kind: ZstFaultKind, at: ZstWhere) -> ZstFault
 //     println("${zstderror.kind_name(ZstTruncatedFrame)}")  // truncated-frame
 // ```
 pub fn kind_name(k: ZstFaultKind) -> Str
-    todo("zstd-nv.zstderror.kind_name")
+    match k
+        ZstBadMagic                  => "bad-magic"
+        ZstReservedBitSet            => "reserved-bit-set"
+        ZstWindowTooLarge(_, _)      => "window-too-large"
+        ZstContentSizeMismatch(_, _) => "content-size-mismatch"
+        ZstReservedBlockType         => "reserved-block-type"
+        ZstBlockTooLarge(_, _)       => "block-too-large"
+        ZstBadLiteralsHeader         => "bad-literals-header"
+        ZstBadHuffmanTable(_)        => "bad-huffman-table"
+        ZstNoPreviousHuffmanTable    => "no-previous-huffman-table"
+        ZstAccuracyLogTooLarge(_, _) => "accuracy-log-too-large"
+        ZstBadNormalizedCounts(_, _) => "bad-normalized-counts"
+        ZstNoPreviousFseTable        => "no-previous-fse-table"
+        ZstOffsetTooLarge(_, _)      => "offset-too-large"
+        ZstZeroOffset                => "zero-offset"
+        ZstLiteralsNotConsumed(_, _) => "literals-not-consumed"
+        ZstChecksumMismatch(_, _)    => "checksum-mismatch"
+        ZstDictionaryMissing(_)      => "dictionary-missing"
+        ZstBadDictionary             => "bad-dictionary"
+        ZstTruncatedFrame            => "truncated-frame"
+        ZstTrailingBytes             => "trailing-bytes"
+        ZstSourceFailed(_)           => "source-failed"
+        ZstBadParameter(_)           => "bad-parameter"
+        ZstUnsupported(_)            => "unsupported"
+        ZstBadBitstream(_)           => "bad-bitstream"
 
 // The standard `Error` implementation, so a Zstandard fault can be
 // reported by anything that reports errors.
@@ -243,7 +272,10 @@ impl Error for ZstFault
     // rather than left for the caller to add, because a compressed
     // frame has no other landmark a person can navigate to.
     fn message(self) -> Str
-        todo("zstd-nv.zstderror.ZstFault.message")
+        let name = kind_name(self.kind)
+        let detail = detail_of(self.kind)
+        let at = self.at
+        "${name}${detail} (frame ${at.frame}, block ${at.block}, byte ${at.offset})"
 
 // Whether more bytes could turn this fault into a success.
 //
@@ -261,7 +293,10 @@ impl Error for ZstFault
 //     println("${zstderror.is_incomplete(ZstTruncatedFrame)}")   // true
 // ```
 pub fn is_incomplete(k: ZstFaultKind) -> Bool
-    todo("zstd-nv.zstderror.is_incomplete")
+    match k
+        ZstTruncatedFrame  => true
+        ZstSourceFailed(_) => true
+        _                  => false
 
 // Whether this fault means the bytes are damaged, as opposed to
 // missing, unsupported or asked for wrongly.
@@ -276,4 +311,30 @@ pub fn is_incomplete(k: ZstFaultKind) -> Bool
 //     println("${zstderror.is_corrupt(ZstZeroOffset)}")     // true
 // ```
 pub fn is_corrupt(k: ZstFaultKind) -> Bool
-    todo("zstd-nv.zstderror.is_corrupt")
+    match k
+        ZstWindowTooLarge(_, _) => false
+        ZstDictionaryMissing(_) => false
+        ZstTruncatedFrame       => false
+        ZstTrailingBytes        => false
+        ZstSourceFailed(_)      => false
+        ZstBadParameter(_)      => false
+        ZstUnsupported(_)       => false
+        _                       => true
+
+// The numbers a kind carries, as the text that follows its name.
+fn detail_of(k: ZstFaultKind) -> Str
+    match k
+        ZstWindowTooLarge(wanted, allowed)      => ": wanted ${wanted}, allowed ${allowed}"
+        ZstContentSizeMismatch(declared, made)  => ": declared ${declared}, produced ${made}"
+        ZstBlockTooLarge(size, allowed)         => ": ${size} bytes, allowed ${allowed}"
+        ZstBadHuffmanTable(symbol)              => ": symbol ${symbol}"
+        ZstAccuracyLogTooLarge(log, allowed)    => ": log ${log}, allowed ${allowed}"
+        ZstBadNormalizedCounts(sum, expected)   => ": sum ${sum}, expected ${expected}"
+        ZstOffsetTooLarge(offset, available)    => ": offset ${offset}, available ${available}"
+        ZstLiteralsNotConsumed(used, available) => ": used ${used}, available ${available}"
+        ZstChecksumMismatch(found, computed)    => ": found ${found}, computed ${computed}"
+        ZstDictionaryMissing(id)                => ": id ${id}"
+        ZstBadParameter(value)                  => ": value ${value}"
+        ZstUnsupported(section)                 => ": section ${section}"
+        ZstBadBitstream(section)                => ": ${section}"
+        _                                       => ""

@@ -3,6 +3,6 @@
 [bitstream-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "e445c7e82c01e2ade0d6199683d938849cf56a6e6b41ffd39490d6effc04c9e4"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "61d89b97b1ee93444d281cf8a40cc587fbaee87a44a32ceefd5ba73fa6e1de78"
