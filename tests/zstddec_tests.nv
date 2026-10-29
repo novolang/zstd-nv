@@ -1,9 +1,6 @@
 // zstddec_tests.nv — the API suite for the decoder's contract and the
 // encoder's scope.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: zstd-nv.<module>.<fn>`.
-//
 // WHAT IS BEING ASSERTED HERE IS THE CONTRACT, NOT THE ARITHMETIC.  The
 // codec's numbers are in `zstdframe_tests.nv` and
 // `zstdentropy_tests.nv`, each one read off RFC 8878.  What is here is
@@ -13,13 +10,9 @@
 // is allocated, that a skippable frame is passed over rather than
 // refused, and that `finish` is the only thing that verifies.
 //
-// THE ROUND TRIP IS THE TEST THAT MATTERS, AND IT IS NOT HERE YET.
-// `compress` then `decompress` giving back the input is the property
-// this package exists to satisfy, and it cannot be written as a
-// fixed-vector assertion — it is a property over arbitrary input, so it
-// belongs in a proptest-nv run beside this file, against the reference
-// implementation's decode corpus, when the bodies land.  The assertions
-// below are the ones a corpus cannot make.
+// The round trip, and the frames the reference tool wrote and read, are
+// in `zstdenc_tests.nv` and `vectors_tests.nv`. The assertions below
+// are the ones a corpus cannot make.
 
 use std.test
 use std.bytes

@@ -3,9 +3,6 @@
 // and their normalised counts, the sequence code tables, the
 // repeated-offset rule, and XXH64.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: zstd-nv.<module>.<fn>`.
-//
 // WHERE THE NUMBERS COME FROM.  Three kinds of oracle, and each case
 // says which:
 //
@@ -26,10 +23,8 @@
 //   algorithm's own test vectors and is what `xxhsum` prints for an
 //   empty file.
 //
-// The reference implementation's decode corpus is the oracle the row on
-// the grid names, and it arrives as a generated run beside this file
-// when the bodies land: every frame in it decoded, and each one's
-// literals, sequences and checksum compared against the reference.
+// `vectors_tests.nv` decodes frames the reference tool wrote, which
+// checks the same tables through whole frames.
 
 use std.test
 use std.bytes

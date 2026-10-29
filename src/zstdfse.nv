@@ -18,15 +18,11 @@
 // `read_table_description` takes and answers bitstream-nv's
 // `BitReader`, and this package declares no bit reader of its own.
 //
-// The three SEQUENCE streams and the Huffman-coded literals are read
-// BACKWARD, from the last byte of their section down, and bitstream-nv
-// has no such order today.  Those reads are therefore below this
-// package's public surface: `decode_sequences` takes the bytes and
-// answers the sequences, and the accumulator it walks them with is not
-// in any signature here.  The README's "What bitstream-nv still owes
-// this package" says what would change when the third order lands, and
-// it is a small change — a `BitOrder` variant and a constructor — not a
-// redesign.
+// The three sequence streams and the Huffman-coded literals are read
+// backward, from the last byte of their section down. The bit-reader
+// package has no such order, so `zstdrev` reads them, and
+// `zstdseq.decode_sequences` takes the bytes of the section and answers
+// the sequences.
 //
 // A NORMALISED COUNT OF `-1` IS "LESS THAN ONE".  § 4.1.1 gives a
 // symbol that occurs but occurs rarely a count of minus one, which
@@ -288,7 +284,7 @@ pub fn read_table_description(r: BitReader, s: ZstSeqStream) -> Result<ZstFseRea
 // A table description that was read: the table, and where the reader
 // ended up.
 //
-// A struct rather than a tuple because the reader is the load-bearing
+// A struct rather than a tuple because the reader is the half
 // half — a caller that dropped it would have no way to find the next
 // section — and a named field is harder to drop than a second tuple
 // element.
@@ -509,6 +505,23 @@ pub fn with_table(prev: ZstSeqTables, t: ZstFseTable) -> ZstSeqTables
             ZstSeqTables { literal_lengths: prev.literal_lengths, offsets: prev.offsets,
                            match_lengths: t, established: true }
 
+// The field that declares a sequence count: the inverse of `sequence_count`.
+//
+// One byte below 128, two bytes up to 32,511, three above that.
+//
+// ```novo
+// use zstdfse
+//
+// fn main() [io]
+//     println("${zstdfse.count_field(300)}")                // [129, 44]
+// ```
+pub fn count_field(count: Int) -> Bytes
+    if count < 128
+        return bytes.u8(count)
+    if count < 0x7F00
+        return bytes.concat([bytes.u8((count >> 8) + 128), bytes.u8(count & 255)])
+    bytes.concat([bytes.u8(255), bytes.u16_le(count - 0x7F00)])
+
 // How many sequences a block declares, and how many bytes said so.
 //
 // § 3.1.1.3.2.1's variable-length count: one byte below 128, two up to
@@ -577,6 +590,7 @@ fn mode_from(bits: Int) -> ZstFseMode
 fn built(s: ZstSeqStream, accuracy_log: Int, counts: [Int]) -> ZstFseTable
     match build(s, accuracy_log, counts)
         Ok(t)  => t
+        // cov: skip — the three fixed distributions sum to their table sizes, so the build cannot be refused
         Err(_) => rle_table(s, 0)
 
 // Read an accuracy log and normalised counts with the bounds the caller
@@ -699,6 +713,7 @@ pub fn build_bounded(s: ZstSeqStream, accuracy_log: Int, counts: [Int], max_log:
                 position = (position + step) & mask
             k = k + 1
         sym = sym + 1
+    // cov: skip — for counts that sum to the table size the walk returns to its start; this guards that invariant
     if position != 0
         return Err(bad_sum(sum, size))
     var width_bits: [Int] = list.zeros(size)

@@ -4,6 +4,58 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.0 — 2026-10-29
+
+The first implementation of the interface published as 0.0.1 to 0.0.4.
+Every function has a body, the package is `experimental`, and
+`novo test` measures every line under `src/` as covered, apart from six
+lines excused in place with their reasons.
+
+- The decoder reads what the reference tool writes.  `tests/vectors.py`
+  makes 18 frames with `zstd` 1.5 across levels 1 to 19, window logs 10
+  to 27, streamed and file input, with and without a checksum, and the
+  suite decodes each whole and in chunks of 1, 7 and 1000 bytes.  The
+  hash of each input is computed by an XXH64 written separately in the
+  script.  Two dictionary rows use a dictionary the reference tool
+  trained.
+- The encoder writes frames the reference decoder reads.
+  `tests/encoder.py` decodes the 16 pinned frames with `zstd -d`
+  (with `-D` for the dictionary rows) and compares them with their
+  inputs before it writes the table.  The encoder writes raw literals
+  and the predefined sequence tables, so a text frame comes out at about
+  two thirds of the size the reference tool gives at level 3.
+- `tests/hostile.py` builds 47 frames that are wrong in one named way,
+  each with the fault kind the decoder must answer, and the suite feeds
+  every prefix and every single-byte change of a good frame.
+- The window is allocated as the frame produces content.  A frame that
+  declares a 128 MiB window costs 4 KiB until it writes more.
+
+Changes to the interface, all of them additions or narrowings:
+
+- `ZstFaultKind` has a new variant, `ZstBadBitstream(section: Str)`,
+  for a backward stream whose closing bit is missing or whose bits are
+  not all used.
+- `zstdseq.execute` and `zstdseq.emit_literals` take the window as
+  `var w`, and `ZstWindow.data` is a `var` field: the ring is written in
+  place and the window answered is the one to use next.  The window
+  `zstdseq.window` makes starts at 4 KiB and grows to `size`, and a
+  `size` under 1 KiB is raised to it instead of being refused.
+- `ZstDecoder` and `ZstEncoder` carry the fields the machines need
+  between calls (`pending`, the entropy state, `history`, `hash`).
+  Code that builds either by writing the struct literal must add them.
+- `zstdfse.table_for` answers `None` for the run-length mode as well as
+  the FSE-compressed one, because both tables are in the bytes.
+- `zstdfse.build` accepts any accuracy log from 0 up to the stream's
+  maximum, not only 5 and up, and refuses counts whose walk does not
+  close.
+- New functions: `zstdfse.read_bounded` and `zstdfse.build_bounded`
+  (the table description and table build with the bounds the caller
+  names, used for the Huffman weights), `zstdfse.count_field`,
+  `zstdlit.raw_header`, and the module `zstdrev` for backward streams.
+- `zstdframe.header_length` answers 6 to 18, not 5 to 18: a header has
+  at least a descriptor and one more byte.
+- The dependency is `bitstream-nv ^0.1.0`.
+
 ## 0.0.3 — 2026-10-25
 
 A file that names a sibling module's type, function or constant has the `use` line for that module (E2033, E2003), and the two illustrations in the README are fenced as illustrations.  No signature changed.

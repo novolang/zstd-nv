@@ -6,14 +6,13 @@
 // is a run of them followed by whatever literals are left over, and
 // executing them in order against a window produces the block's output.
 //
-// THE WINDOW IS THE CALLER'S, AND ITS SIZE IS THE FRAME'S DEMAND.  A
+// THE WINDOW IS THE FRAME'S DEMAND AND THE CALLER'S LIMIT.  A
 // back-reference may reach `window_size` bytes into the past, so the
-// decoder needs that much history and there is no decoding with less.
-// The frame header says how much (`zstdframe.window_size_of`), the
-// caller decides whether to pay it, and `window` is where the caller
-// hands the memory over.  A decoder that sized its own window would be
-// a decoder a frame could make allocate 3.75 GiB, which is why the
-// number crosses the interface before anything is allocated.
+// decoder needs that much history. The frame header says how much
+// (`zstdframe.window_size_of`) and the caller decides whether to allow
+// it. The window is written in place: `execute` and `emit_literals` take
+// it as `var` and answer the window to use next. Its buffer grows with
+// the content produced, up to `size`.
 //
 // THREE REPEATED OFFSETS, AND THE RULE THAT SURPRISES EVERYBODY.
 // § 3.1.1.3.2.1.2 lets a sequence say "the same distance as one of the
@@ -34,7 +33,7 @@
 // numbers has to as well.
 //
 // THE BASELINES ARE TABLES IN THE FORMAT, NOT ARITHMETIC.  Literal
-// length code 20 means 4,096 plus 10 extra bits; match length code 40
+// length code 25 means 64 plus 6 extra bits; match length code 44
 // means 259 plus 8.  There is no formula — the tables in § 3.1.1.3.2.1.1
 // were chosen, not derived — so they are functions here and a reader
 // checking one against the specification is comparing a number with a
@@ -350,7 +349,7 @@ pub struct ZstWindow
 // ```
 pub fn window(size: Int) -> ZstWindow
     let kept = max_of(size, 1024)
-    ZstWindow { data: bytes.zeros(kept), size: kept, at: 0, produced: 0 }
+    ZstWindow { data: bytes.zeros(min_of(kept, 4096)), size: kept, at: 0, produced: 0 }
 
 // A window of `size` bytes primed with a prefix.
 //
@@ -375,6 +374,7 @@ pub fn window_of(prefix: Bytes, size: Int) -> ZstWindow
     var w = window(size)
     let n = bytes.len(prefix)
     let from = max_of(0, n - w.size)
+    grow(var w, n - from)
     var ring = w.data
     let at = ring_put(var ring, w.size, 0, prefix, from, n - from)
     ZstWindow { data: w.data, size: w.size, at: at, produced: n }
@@ -453,6 +453,7 @@ pub fn execute(var w: ZstWindow, s: ZstSequence, literals: Bytes,
                                    zstderror.here(0, -1, -1)))
     var out = bytes.zeros(ll + s.match_length)
     bytes.copy_into(out, 0, literals, from, ll)
+    grow(var w, ll + s.match_length)
     var ring = w.data
     var at = ring_put(var ring, w.size, w.at, literals, from, ll)
     var read = at - s.offset
@@ -515,6 +516,7 @@ pub fn emit_literals(var w: ZstWindow, literals: Bytes, from: Int,
     if n < 0 or from < 0 or from + n > bytes.len(literals)
         return Err(zstderror.fault(ZstLiteralsNotConsumed(from + n, bytes.len(literals)),
                                    zstderror.here(0, -1, -1)))
+    grow(var w, n)
     var ring = w.data
     let at = ring_put(var ring, w.size, w.at, literals, from, n)
     Ok(ZstExecuted { window: ZstWindow { data: w.data, size: w.size, at: at,
@@ -643,3 +645,18 @@ fn ring_put(var data: Bytes, size: Int, at: Int, src: Bytes, from: Int, n: Int) 
     bytes.copy_into(data, pos, src, start, first)
     bytes.copy_into(data, 0, src, start + first, count - first)
     (pos + count) % size
+
+// The ring is allocated as it fills, so a frame that declares a large
+// window costs memory only as far as it produces content. Called before
+// every write: afterwards the buffer holds `need` more bytes from `at`,
+// or is the full `size`.
+fn grow(var w: ZstWindow, need: Int)
+    let have = bytes.len(w.data)
+    if have >= w.size or w.at + need <= have
+        return
+    var cap = max_of(2 * have, w.at + need)
+    if cap > w.size
+        cap = w.size
+    var bigger = bytes.zeros(cap)
+    bytes.copy_into(bigger, 0, w.data, 0, have)
+    w.data = bigger

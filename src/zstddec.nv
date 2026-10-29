@@ -1,71 +1,43 @@
-// zstddec.nv — the load-bearing interface: a Zstandard decoder that
-// performs nothing.
+// zstddec.nv — the decoder: a feed-and-drain state machine.
 //
-// THE SHAPE, AND WHY IT IS THIS ONE
-//
-// `zstd-nv` is a `core` package, so its budget is no effects at all and
-// it may not read a file, a socket or standard input.  A compressed
-// stream is exactly the thing a caller wants to stream.  Those two facts
-// are reconciled by a FEED-AND-DRAIN STATE MACHINE: the host holds the
-// stream, hands this package whatever bytes it has, and gets back the
-// content those bytes produced plus a decoder to hand the next chunk
-// to.  Nothing here reads and nothing here waits.
+// The package performs no input or output. The host holds the stream,
+// hands the decoder whatever bytes it has, and gets back the content
+// those bytes produced and a decoder to hand the next chunk to.
 //
 //     var d = zstddec.decoder()
 //     let (d2, out) = zstddec.feed(d, chunk)      // as many times as you like
 //     let tail = zstddec.finish(d2)!              // once, at end of stream
 //
-// A chunk may split ANYTHING — a frame header between its descriptor
-// and its window byte, a block header between its second and third
-// byte, a Huffman code, the content checksum — and the decoder carries
-// whatever it could not finish into the next call.  That is the whole
-// contract, and it is why `feed` returns a NEW decoder rather than
-// mutating one: `[mutate]` is a host effect and this package has none.
+// A chunk may split anything: a frame header between its descriptor and
+// its window byte, a block header between its second and third byte, a
+// Huffman code, the content checksum. The decoder keeps what it could
+// not finish and continues on the next call. `feed` returns a new
+// decoder instead of changing one, because changing a value passed in
+// is an effect and this package has none.
 //
-// THE WINDOW IS THE CALLER'S BUDGET, AND IT IS THE ONE DECISION THIS
-// PACKAGE WILL NOT MAKE FOR YOU
+// Memory is the caller's decision. A frame header can ask for a window
+// of up to 3.75 GiB, so `decoder()` starts with a window limit of 8 MiB,
+// the size RFC 8878 section 3.1.1.1.2 says a decoder should support. A
+// frame that asks for more is `ZstWindowTooLarge`, carrying both
+// numbers so the caller can raise the limit and try again. The window
+// is allocated as the frame produces content, so a frame costs memory
+// only as far as it writes. `with_limit` is a second bound, on the
+// output: a frame of a few kilobytes can expand to gigabytes.
 //
-// A frame header can ask for a 3.75 GiB window, and a decoder that
-// simply obeyed would be a decoder any file could make exhaust a
-// machine's memory.  So `decoder()` starts at
-// `zstdframe.default_window_limit` — 8 MiB, the size RFC 8878
-// § 3.1.1.1.2 says a decoder should support — and a frame that asks for
-// more is `ZstWindowTooLarge` carrying both numbers, so the caller can
-// raise the limit deliberately and retry rather than discovering the
-// demand as a failed allocation.
+// `feed` returns no `Result`. A corrupt block at byte 40,000 does not
+// discard the 39,999 bytes before it, so the output comes back, the
+// decoder is left failed, and `error` says why. The failure is sticky,
+// because a compressed block may use the tables of the block before it.
 //
-// `with_limit` is the second bound and a different one: it caps the
-// OUTPUT.  A Zstandard frame can declare a content size it does not
-// produce and produce content without declaring a size, so a decoder
-// with no output bound will one day be handed a bomb.  The default is
-// unbounded because a caller decompressing something it wrote itself
-// does not want a ceiling, and the README says so where a reader will
-// see it.
+// Bytes a `feed` returned are not known to be correct until the frame's
+// checksum has been compared. A failed checksum or content size is
+// recorded in the decoder and reported by `error` and `finish`;
+// `decompress` returns nothing until both have passed.
 //
-// WHY `feed` DOES NOT RETURN A `Result`
-//
-// It returns the output the chunk produced and a decoder that may have
-// gone bad, and `error` is what asks.  A corrupt block at byte 40,000
-// does not throw away the 39,999 bytes before it: a caller recovering a
-// damaged archive wants the prefix, and a signature that made the
-// failure the return value would have had to choose between the bytes
-// and the reason.  The failure is sticky — once set it is never
-// cleared, because a Zstandard block's entropy tables are carried from
-// the block before it and a decoder that lost them has no way back.
-//
-// BYTES A `feed` RETURNED ARE NOT YET KNOWN TO BE CORRECT.  The content
-// checksum is in the trailer, so a streaming decoder cannot verify as
-// it goes and must not pretend to.  Only a successful `finish` says the
-// content was what the encoder wrote.  A caller who cannot tolerate
-// that buffers until `finish`, or uses `decompress`, which does.
-//
-// A FILE IS A SEQUENCE OF FRAMES, AND THIS DECODER READS ALL OF THEM.
-// § 3.1 defines a Zstandard file that way, skippable frames included,
-// and a decoder that stopped after the first would refuse ordinary
-// files — a long `.zst` usually has a skippable seek table in front of
-// it.  `frames_done` counts what has been finished, and
-// `last_skippable` is how a caller reads the seek table it just went
-// past.
+// A file is a sequence of frames, skippable ones included, and this
+// decoder reads all of them (RFC 8878 section 3.1). `frames_done` counts
+// the finished frames and `last_skippable` holds the tag and content of
+// the most recent skippable frame, which is where a seek table lives.
 
 use zstderror
 use zstdframe
@@ -672,13 +644,12 @@ fn settle(d: ZstDecoder, var c: Run) -> (ZstDecoder, Bytes)
                             standard: c.standard }
     (next, bytes.concat(c.outs))
 
+// Take units until one does not complete or fails. Every failing step
+// answers false, so the loop ends the moment a fault is recorded.
 fn drain(var c: Run)
     var running = true
     while running
-        if c.failure != None
-            running = false
-        else
-            running = step(var c)
+        running = step(var c)
 
 fn step(var c: Run) -> Bool
     if c.state == STATE_FRAME
@@ -739,6 +710,7 @@ fn start_frame(var c: Run) -> Bool
     if n < need
         return false
     match zstdframe.parse_header(c.src, c.pos)
+        // cov: skip — the magic, the descriptor and the length were checked above, so the parse cannot fail
         Err(f) => fail_with(var c, f)
         Ok(h)  =>
             if h.window_size > c.window_limit
@@ -802,17 +774,20 @@ fn step_block(var c: Run) -> Bool
                 ZstRawBlock        =>
                     match zstdseq.emit_literals(var c.window, body, 0, need)
                         Ok(e)  => out = bytes.clone(e.out)
+                        // cov: skip — the body is exactly `need` bytes, so the copy cannot run short
                         Err(f) => return fail_with(var c, f)
                 ZstRleBlock        =>
                     var fill = bytes.zeros(b.size)
                     bytes.fill(fill, 0, b.size, bytes.byte_at(body, 0) ?? 0)
                     match zstdseq.emit_literals(var c.window, fill, 0, b.size)
                         Ok(e)  => out = bytes.clone(e.out)
+                        // cov: skip — `fill` is exactly `b.size` bytes, so the copy cannot run short
                         Err(f) => return fail_with(var c, f)
                 ZstCompressedBlock =>
                     match decode_block(var c, body, allowed)
                         Ok(o)  => out = bytes.clone(o)
                         Err(f) => return fail_with(var c, f)
+                // cov: skip — `parse_block_header` refuses the reserved type before this match
                 ZstReservedBlock   =>
                     return fail(var c, ZstReservedBlockType)
             let made = bytes.len(out)

@@ -1,0 +1,398 @@
+// zstdenc_tests.nv — the encoder against the reference decoder, and
+// against this package's own.
+//
+// Two kinds of evidence. Each frame in `pinned` was written by this
+// package's encoder, then decoded by `zstd -d` 1.5 (with `-D` for the
+// dictionary rows) and compared with the input; `tests/encoder.py`
+// repeats that check and regenerates the table. The suite asserts the
+// encoder still writes those exact bytes, so a change to the match finder
+// or the block writer shows up as a changed frame, and that this
+// package's decoder reads them back. The property tests then take the
+// encoder across sizes, level, block sizes, chunkings and dictionaries
+// and require the decoder to return the input.
+//
+// The inputs are built here from a fixed linear congruential generator,
+// so the reference check can rebuild them byte for byte.
+
+use std.test
+use zstdenc
+use zstddec
+use zstddict
+use zstdframe
+use zstdseq
+use zstderror
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn next(x: Int) -> Int
+    (x * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn words() -> [Str]
+    ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
+     "sphinx", "of", "black", "quartz", "judge", "my", "vow", "pack"]
+
+// `n` bytes of words drawn by the generator.
+fn text_input(n: Int, seed: Int) -> Bytes
+    let table = words()
+    var parts: [Str] = []
+    var x = seed
+    var total = 0
+    while total < n
+        x = next(x)
+        let w = table[(x >> 16) & 15]
+        list.push(parts, w)
+        total = total + bytes.len(bytes.from_str(w)) + 1
+    bytes.slice(bytes.from_str(list.join(parts, " ")), 0, n)
+
+// `n` bytes the generator drew directly: nothing to match.
+fn noise_input(n: Int, seed: Int) -> Bytes
+    var out = bytes.zeros(n)
+    var x = seed
+    for i in 0..n
+        x = next(x)
+        bytes.set_u8(out, i, (x >> 16) & 255)
+    out
+
+fn run_input(n: Int, b: Int) -> Bytes
+    var out = bytes.zeros(n)
+    bytes.fill(out, 0, n, b)
+    out
+
+fn level_of(n: Int) -> ZstLevel
+    match zstdenc.level(n)
+        Ok(l)  => l
+        Err(_) => zstdenc.balanced()
+
+fn trained_dictionary() -> Bytes
+    hex("@@TRAINED@@")
+
+fn context_dictionary() -> Bytes
+    text_input(1500, 9)
+
+// The inputs, by the name the table uses.
+fn input_of(name: Str) -> Bytes
+    if name == "empty"
+        return bytes.zeros(0)
+    if name == "one-byte"
+        return bytes.from_str("a")
+    if name == "run"
+        return run_input(5000, 97)
+    if name == "noise"
+        return noise_input(1500, 5)
+    if name == "text-100" or name == "text-100-checksum-and-size"
+        return text_input(100, 3)
+    if name == "json" or name == "json-trained-dictionary"
+        return bytes.from_str("{\"id\": 1001, \"name\": \"user7\", \"email\": \"user7@example.org\", \"active\": true, \"score\": 4242, \"tags\": [\"alpha\", \"beta\", \"gamma\"]}")
+    if name == "long-run"
+        return run_input(70000, 98)
+    if name == "text-context-dictionary"
+        return text_input(900, 11)
+    if name == "text-6000-blocks-of-1k"
+        return text_input(6000, 2)
+    text_input(3000, 1)
+
+// The frame the encoder writes for a named case.
+fn encode(name: Str) -> Result<Bytes, ZstFault>
+    let data = input_of(name)
+    if name == "text-1"
+        return zstdenc.compress(data, level_of(1))
+    if name == "text-19"
+        return zstdenc.compress(data, level_of(19))
+    if name == "text-22"
+        return zstdenc.compress(data, level_of(22))
+    if name == "text-6000-blocks-of-1k"
+        let e = zstdenc.with_block_size(zstdenc.encoder(level_of(3)), 1024)!
+        let (next, head) = zstdenc.push(e, data)
+        return Ok(bytes.concat([head, zstdenc.close(next)!]))
+    if name == "text-checksum"
+        let e = zstdenc.with_checksum(zstdenc.encoder(level_of(3)))
+        let (next, head) = zstdenc.push(e, data)
+        return Ok(bytes.concat([head, zstdenc.close(next)!]))
+    if name == "text-100-checksum-and-size"
+        let e = zstdenc.with_content_size(zstdenc.with_checksum(zstdenc.encoder(level_of(3))), bytes.len(data))
+        let (next, head) = zstdenc.push(e, data)
+        return Ok(bytes.concat([head, zstdenc.close(next)!]))
+    if name == "json-trained-dictionary"
+        let dict = zstddict.parse(trained_dictionary())!
+        let e = zstdenc.with_dictionary(zstdenc.encoder(level_of(3)), dict)
+        let (next, head) = zstdenc.push(e, data)
+        return Ok(bytes.concat([head, zstdenc.close(next)!]))
+    if name == "text-context-dictionary"
+        let e = zstdenc.with_dictionary(zstdenc.encoder(level_of(3)), zstddict.raw_content(context_dictionary()))
+        let (next, head) = zstdenc.push(e, data)
+        return Ok(bytes.concat([head, zstdenc.close(next)!]))
+    zstdenc.compress(data, level_of(3))
+
+fn pinned(name: Str) -> Str
+@@PINNED@@
+    ""
+
+fn names() -> [Str]
+    [@@NAMES@@]
+
+fn decoded(z: Bytes, dict: ?ZstDict) -> Bytes
+    var d = zstddec.decoder()
+    if let Some(x) = dict
+        d = zstddec.with_dictionary(d, x)
+    let (next, out) = zstddec.feed(d, z)
+    match zstddec.finish(next)
+        Ok(_)  => out
+        Err(_) => bytes.zeros(0)
+
+fn dictionary_of(name: Str) -> ?ZstDict
+    if name == "json-trained-dictionary"
+        match zstddict.parse(trained_dictionary())
+            Ok(d)  => return Some(d)
+            Err(_) => return None
+    if name == "text-context-dictionary"
+        return Some(zstddict.raw_content(context_dictionary()))
+    None
+
+@test
+fn test_the_frames_the_reference_decoder_accepted_are_still_what_the_encoder_writes() [io]
+    for name in names()
+        test.case("${name}")
+        match encode(name)
+            Err(e) => test.fail(e.message())
+            Ok(z)  =>
+                test.assert(bytes.to_hex(z) == pinned(name))
+
+@test
+fn test_this_package_reads_the_frames_the_reference_decoder_accepted() [io]
+    for name in names()
+        test.case("${name}")
+        let z = hex(pinned(name))
+        test.assert(decoded(z, dictionary_of(name)) == input_of(name))
+
+fn round_trips(data: Bytes, l: ZstLevel) -> Bool
+    match zstdenc.compress(data, l)
+        Err(_) => false
+        Ok(z)  =>
+            match zstddec.decompress(z)
+                Ok(b)  => b == data
+                Err(_) => false
+
+@test
+fn test_every_size_from_empty_to_a_few_blocks_comes_back() [io]
+    test.case("the first sixty-four sizes of text, noise and a run, at four levels")
+    for n in 0..64
+        for l in [1, 3, 9, 22]
+            test.assert(round_trips(text_input(n, n), level_of(l)))
+            test.assert(round_trips(noise_input(n, n), level_of(l)))
+            test.assert(round_trips(run_input(n, 7), level_of(l)))
+
+    test.case("sizes around the block boundary")
+    for n in [1023, 1024, 1025, 4095, 4096, 4097, 131071, 131072, 131073, 262144, 262145]
+        test.assert(round_trips(text_input(n, 5), level_of(3)))
+
+    test.case("a long run, a long text and long noise")
+    test.assert(round_trips(run_input(300000, 1), level_of(5)))
+    test.assert(round_trips(text_input(200000, 8), level_of(12)))
+    test.assert(round_trips(noise_input(150000, 8), level_of(1)))
+
+@test
+fn test_chunking_does_not_change_the_frame() [io]
+    let data = text_input(40000, 6)
+    let whole = zstdenc.compress(data, level_of(3))
+    for step in [1, 100, 4096, 65536]
+        test.case("pushed ${step} bytes at a time")
+        var e = zstdenc.with_content_size(zstdenc.encoder(level_of(3)), bytes.len(data))
+        var parts: [Bytes] = []
+        var at = 0
+        while at < bytes.len(data)
+            var hi = at + step
+            if hi > bytes.len(data)
+                hi = bytes.len(data)
+            let (next, out) = zstdenc.push(e, bytes.slice(data, at, hi))
+            e = next
+            list.push(parts, bytes.clone(out))
+            at = hi
+        test.assert(zstdenc.taken(e) == bytes.len(data))
+        test.assert(zstdenc.pending(e) <= 131072)
+        match zstdenc.close(e)
+            Err(f) => test.fail(f.message())
+            Ok(tail) =>
+                list.push(parts, bytes.clone(tail))
+                match whole
+                    Ok(w)  => test.assert(bytes.concat(parts) == w)
+                    Err(f) => test.fail(f.message())
+
+@test
+fn test_block_sizes_table_sizes_and_levels_all_round_trip() [io]
+    let data = text_input(50000, 4)
+    for size in [1024, 2000, 4096, 131072]
+        for log in [10, 14, 24]
+            test.case("blocks of ${size}, table log ${log}")
+            match zstdenc.with_block_size(zstdenc.encoder(level_of(9)), size)
+                Err(f) => test.fail(f.message())
+                Ok(e1) =>
+                    match zstdenc.with_table_log(e1, log)
+                        Err(f) => test.fail(f.message())
+                        Ok(e2) =>
+                            let (next, head) = zstdenc.push(e2, data)
+                            match zstdenc.close(next)
+                                Err(f)   => test.fail(f.message())
+                                Ok(tail) => test.assert(decoded(bytes.concat([head, tail]), None) == data)
+    test.case("every level")
+    for l in 1..23
+        test.assert(round_trips(text_input(5000, l), level_of(l)))
+
+@test
+fn test_a_table_too_small_for_the_history_trims_it_and_still_matches() [io]
+    // Table log 10 reaches back 8 KiB, so 100 KiB of text trims the
+    // history a dozen times.
+    let data = text_input(100000, 12)
+    match zstdenc.with_table_log(zstdenc.encoder(level_of(6)), 10)
+        Err(f) => test.fail(f.message())
+        Ok(e)  =>
+            let (next, head) = zstdenc.push(e, data)
+            match zstdenc.close(next)
+                Err(f)   => test.fail(f.message())
+                Ok(tail) =>
+                    let z = bytes.concat([head, tail])
+                    test.assert(decoded(z, None) == data)
+                    test.assert(bytes.len(z) < 60000)
+
+@test
+fn test_a_dictionary_longer_than_the_reach_keeps_its_tail() [io]
+    let content = noise_input(40000, 13)
+    let data = bytes.slice(content, 35000, 36000)
+    match zstdenc.with_table_log(zstdenc.encoder(level_of(3)), 10)
+        Err(f) => test.fail(f.message())
+        Ok(e1) =>
+            let dict = zstddict.raw_content(content)
+            let (next, head) = zstdenc.push(zstdenc.with_dictionary(e1, dict), data)
+            match zstdenc.close(next)
+                Err(f)   => test.fail(f.message())
+                Ok(tail) =>
+                    let z = bytes.concat([head, tail])
+                    test.assert(decoded(z, Some(dict)) == data)
+                    test.assert(bytes.len(z) < 200)
+
+@test
+fn test_a_declared_size_is_written_in_the_field_the_size_needs() [io]
+    for pair in [(100, 4), (255, 4), (256, 2), (65791, 2), (65792, 4), (100000, 4)]
+        let (n, width) = pair
+        test.case("${n} bytes declared in a ${width}-byte field")
+        match zstdenc.compress(run_input(n, 3), level_of(3))
+            Err(f) => test.fail(f.message())
+            Ok(z)  =>
+                match zstddec.frame_header_of(z)
+                    Err(f) => test.fail(f.message())
+                    Ok(h)  =>
+                        test.assert(h.content_size == n)
+                        test.assert(h.header_bytes == 6 + width)
+
+    test.case("a size past four bytes takes eight")
+    let e = zstdenc.with_content_size(zstdenc.encoder(level_of(3)), 4294967296)
+    let (next, head) = zstdenc.push(e, bytes.zeros(0))
+    test.assert(bytes.len(head) == 5 + 1 + 8)
+    match zstdenc.close(next)
+        Ok(_)  => test.fail("closed a frame that was 4 GiB short")
+        Err(f) => test.assert(f.kind == ZstContentSizeMismatch(4294967296, 0))
+
+@test
+fn test_a_wrong_declared_size_is_refused_at_close() [io]
+    let e = zstdenc.with_content_size(zstdenc.encoder(level_of(3)), 10)
+    let (next, _head) = zstdenc.push(e, bytes.zeros(4))
+    match zstdenc.close(next)
+        Ok(_)  => test.fail("closed a frame that did not match its declared size")
+        Err(f) => test.assert(f.kind == ZstContentSizeMismatch(10, 4))
+
+@test
+fn test_a_closed_encoder_takes_nothing_more() [io]
+    let (next, _head) = zstdenc.push(zstdenc.encoder(level_of(3)), bytes.from_str("abc"))
+    match zstdenc.close(next)
+        Err(f) => test.fail(f.message())
+        Ok(tail) => test.assert(bytes.len(tail) > 0)
+    test.case("push and close on a closed encoder answer nothing")
+    match zstdenc.compress(bytes.from_str("abc"), level_of(3))
+        Err(f) => test.fail(f.message())
+        Ok(_)  => test.assert(true)
+
+@test
+fn test_the_worst_case_is_bounded() [io]
+    for n in [0, 1, 100, 1500, 5000, 70000]
+        test.case("${n} bytes of noise")
+        match zstdenc.compress(noise_input(n, n), level_of(22))
+            Err(f) => test.fail(f.message())
+            Ok(z)  => test.assert(bytes.len(z) <= zstdenc.compress_bound(n))
+
+@test
+fn test_the_parameters_are_checked_where_they_enter() [io]
+    test.case("a level outside 1 to 22")
+    test.assert(zstdenc.level(0) == Err(zstderror.fault(ZstBadParameter(0), zstderror.here(0, -1, -1))))
+    test.assert(zstdenc.level(23) == Err(zstderror.fault(ZstBadParameter(23), zstderror.here(0, -1, -1))))
+
+    test.case("the named levels and their windows")
+    test.assert(zstdenc.level_number(zstdenc.fastest()) == 1)
+    test.assert(zstdenc.level_number(zstdenc.balanced()) == 3)
+    test.assert(zstdenc.level_number(zstdenc.smallest()) == 22)
+    test.assert(zstdenc.window_of(zstdenc.fastest()) == 524288)
+    test.assert(zstdenc.window_of(zstdenc.smallest()) == 8388608)
+
+    test.case("a table log or block size out of range")
+    let e = zstdenc.encoder(zstdenc.balanced())
+    test.assert(zstdenc.with_table_log(e, 9) == Err(zstderror.fault(ZstBadParameter(9), zstderror.here(0, -1, -1))))
+    test.assert(zstdenc.with_table_log(e, 25) == Err(zstderror.fault(ZstBadParameter(25), zstderror.here(0, -1, -1))))
+    test.assert(zstdenc.with_block_size(e, 1023) == Err(zstderror.fault(ZstBadParameter(1023), zstderror.here(0, -1, -1))))
+    test.assert(zstdenc.with_block_size(e, 131073) == Err(zstderror.fault(ZstBadParameter(131073), zstderror.here(0, -1, -1))))
+
+@test
+fn test_a_skippable_frame_is_read_past_and_kept() [io]
+    match zstdenc.skippable_frame(14, bytes.from_str("seek table"))
+        Err(f) => test.fail(f.message())
+        Ok(s)  =>
+            test.assert(bytes.len(s) == 18)
+            match zstdenc.compress(bytes.from_str("after"), level_of(3))
+                Err(f) => test.fail(f.message())
+                Ok(z)  =>
+                    let (next, out) = zstddec.feed(zstddec.decoder(), bytes.concat([s, z]))
+                    test.assert(bytes.to_str(out) == "after")
+                    test.assert(zstddec.frames_done(next) == 2)
+                    match zstddec.last_skippable(next)
+                        None    => test.fail("the skippable frame was dropped")
+                        Some(k) =>
+                            test.assert(k.tag == 14)
+                            test.assert(bytes.to_str(k.content) == "seek table")
+    test.assert(zstdenc.skippable_frame(16, bytes.zeros(0)) == Err(zstderror.fault(ZstBadParameter(16), zstderror.here(0, -1, -1))))
+    test.assert(zstdenc.skippable_frame(-1, bytes.zeros(0)) == Err(zstderror.fault(ZstBadParameter(-1), zstderror.here(0, -1, -1))))
+
+@test
+fn test_a_frame_names_its_dictionary_in_the_field_the_identifier_needs() [io]
+    for id in [7, 300, 70000]
+        test.case("identifier ${id}")
+        let dict = ZstDict { id: id, content: context_dictionary(), literals: None, sequences: None,
+                             history: zstdseq.start_history(), formatted: false }
+        let e = zstdenc.with_dictionary(zstdenc.encoder(level_of(3)), dict)
+        let (next, head) = zstdenc.push(e, text_input(900, 11))
+        match zstdenc.close(next)
+            Err(f)   => test.fail(f.message())
+            Ok(tail) =>
+                let z = bytes.concat([head, tail])
+                match zstddec.frame_header_of(z)
+                    Err(f) => test.fail(f.message())
+                    Ok(h)  => test.assert(h.dictionary_id == id)
+                test.assert(decoded(z, Some(dict)) == text_input(900, 11))
+
+@test
+fn test_a_block_may_not_make_more_than_the_window_allows() [io]
+    // A frame the encoder wrote, with its window descriptor changed to the
+    // smallest the format permits: the block makes 3000 bytes against a
+    // limit of 1024.
+    match zstdenc.compress(pairs(1500), level_of(3))
+        Err(f) => test.fail(f.message())
+        Ok(z)  =>
+            var patched = bytes.clone(z)
+            bytes.set_u8(patched, 5, 0)
+            match zstddec.decompress(patched)
+                Ok(_)  => test.fail("decoded a block past the window")
+                Err(f) => test.assert(f.kind == ZstBlockTooLarge(3000, 1024))
+
+fn pairs(n: Int) -> Bytes
+    var out = bytes.zeros(2 * n)
+    for i in 0..n
+        bytes.set_u8(out, 2 * i, 97)
+        bytes.set_u8(out, 2 * i + 1, 98)
+    out

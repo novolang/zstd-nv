@@ -1,0 +1,633 @@
+// units_tests.nv — the small functions of each module, one question at
+// a time, and the refusals a frame cannot easily reach.
+//
+// Where the other suites decode whole frames, this one calls the public
+// functions of a module directly: the code tables of RFC 8878, the
+// headers in every size format, the fault names and messages, the
+// window as a ring, and the faults a hand-built value reaches that a
+// frame built by an encoder never does.
+
+use std.test
+use bitstream
+use zstderror
+use zstdframe
+use zstdfse
+use zstdlit
+use zstdseq
+use zstddict
+use zstddec
+use zstdenc
+use zstdxxh
+use zstdrev
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn fault_at(kind: ZstFaultKind) -> ZstFault
+    zstderror.fault(kind, zstderror.here(0, -1, -1))
+
+fn kind_of(r: Result<Bytes, ZstFault>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(f) => zstderror.kind_name(f.kind)
+
+@test
+fn test_every_fault_kind_has_a_name_a_message_and_a_class() [io]
+    let kinds = [ZstBadMagic, ZstReservedBitSet, ZstWindowTooLarge(2, 1), ZstContentSizeMismatch(3, 4),
+                 ZstReservedBlockType, ZstBlockTooLarge(5, 4), ZstBadLiteralsHeader, ZstBadHuffmanTable(7),
+                 ZstNoPreviousHuffmanTable, ZstAccuracyLogTooLarge(10, 9), ZstBadNormalizedCounts(31, 32),
+                 ZstNoPreviousFseTable, ZstOffsetTooLarge(9, 8), ZstZeroOffset, ZstLiteralsNotConsumed(5, 4),
+                 ZstChecksumMismatch(1, 2), ZstDictionaryMissing(3), ZstBadDictionary, ZstTruncatedFrame,
+                 ZstTrailingBytes, ZstSourceFailed(IoClosed), ZstBadParameter(0), ZstUnsupported("3.1"),
+                 ZstBadBitstream("literals")]
+    let names = ["bad-magic", "reserved-bit-set", "window-too-large", "content-size-mismatch",
+                 "reserved-block-type", "block-too-large", "bad-literals-header", "bad-huffman-table",
+                 "no-previous-huffman-table", "accuracy-log-too-large", "bad-normalized-counts",
+                 "no-previous-fse-table", "offset-too-large", "zero-offset", "literals-not-consumed",
+                 "checksum-mismatch", "dictionary-missing", "bad-dictionary", "truncated-frame",
+                 "trailing-bytes", "source-failed", "bad-parameter", "unsupported", "bad-bitstream"]
+    let details = ["", "", ": wanted 2, allowed 1", ": declared 3, produced 4", "", ": 5 bytes, allowed 4",
+                   "", ": symbol 7", "", ": log 10, allowed 9", ": sum 31, expected 32", "",
+                   ": offset 9, available 8", "", ": used 5, available 4", ": found 1, computed 2",
+                   ": id 3", "", "", "", "", ": value 0", ": section 3.1", ": literals"]
+    for i in 0..list.len(kinds)
+        test.case(names[i])
+        test.assert(zstderror.kind_name(kinds[i]) == names[i])
+        let f = zstderror.fault(kinds[i], zstderror.here(2, 3, 41984))
+        test.assert(f.message() == names[i] + details[i] + " (frame 2, block 3, byte 41984)")
+
+    test.case("only a stream that stopped is incomplete")
+    for k in kinds
+        let stopped = k == ZstTruncatedFrame or k == ZstSourceFailed(IoClosed)
+        test.assert(zstderror.is_incomplete(k) == stopped)
+
+    test.case("damage is corrupt; policy, absence and misuse are not")
+    test.assert(zstderror.is_corrupt(ZstBadBitstream("block")))
+    test.assert(zstderror.is_corrupt(ZstBadMagic))
+    test.assert(zstderror.is_corrupt(ZstDictionaryMissing(1)) == false)
+    test.assert(zstderror.is_corrupt(ZstTrailingBytes) == false)
+    test.assert(zstderror.is_corrupt(ZstUnsupported("x")) == false)
+    test.assert(zstderror.is_corrupt(ZstSourceFailed(IoClosed)) == false)
+
+@test
+fn test_the_frame_header_in_every_field_width() [io]
+    test.case("a header that stops before the magic ends, or before the descriptor")
+    test.assert(zstdframe.parse_header(hex("28b52f"), 0) == Err(zstderror.fault(ZstTruncatedFrame, zstderror.here(0, -1, 0))))
+    test.assert(zstdframe.parse_header(hex("28b52ffd"), 0) == Err(zstderror.fault(ZstTruncatedFrame, zstderror.here(0, -1, 0))))
+
+    test.case("a one-byte dictionary identifier")
+    match zstdframe.parse_header(hex("28b52ffd0100" + "07"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.dictionary_id == 7)
+            test.assert(h.header_bytes == 7)
+
+    test.case("a four-byte dictionary identifier")
+    match zstdframe.parse_header(hex("28b52ffd0300" + "70110100"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.dictionary_id == 70000)
+            test.assert(h.header_bytes == 10)
+
+    test.case("an eight-byte content size")
+    match zstdframe.parse_header(hex("28b52ffd" + "c0" + "00" + "0000000001000000"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.content_size == 4294967296)
+            test.assert(h.header_bytes == 14)
+
+    test.case("a single-segment header takes its window from the content size")
+    match zstdframe.parse_header(hex("28b52ffd" + "20" + "64"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.window_size == 100)
+            test.assert(h.single_segment)
+            test.assert(h.content_size == 100)
+
+@test
+fn test_a_sequence_count_has_three_widths_and_both_directions() [io]
+    test.case("one byte, two bytes, three bytes")
+    for n in [0, 1, 127, 128, 300, 4096, 32511, 32512, 32767, 40000, 65535, 98047]
+        let field = zstdfse.count_field(n)
+        match zstdfse.sequence_count(field, 0)
+            Err(f) => test.fail(f.message())
+            Ok(c)  =>
+                test.assert(c.count == n)
+                test.assert(c.field_bytes == bytes.len(field))
+    test.assert(bytes.len(zstdfse.count_field(127)) == 1)
+    test.assert(bytes.len(zstdfse.count_field(128)) == 2)
+    test.assert(bytes.len(zstdfse.count_field(32511)) == 2)
+    test.assert(bytes.len(zstdfse.count_field(32512)) == 3)
+
+    test.case("a count cut short, at each width")
+    test.assert(zstdfse.sequence_count(bytes.zeros(0), 0) == Err(fault_at(ZstTruncatedFrame)))
+    test.assert(zstdfse.sequence_count(hex("80"), 0) == Err(fault_at(ZstTruncatedFrame)))
+    test.assert(zstdfse.sequence_count(hex("ff00"), 0) == Err(fault_at(ZstTruncatedFrame)))
+
+fn bits_of(fields: [(Int, Int)]) -> Bytes
+    var w = bitstream.writer(BitsLsbFirst)
+    for pair in fields
+        let (value, width) = pair
+        match bitstream.write(w, value, width)
+            Ok(next) => w = next
+            Err(_)   => w = w
+    bitstream.writer_bytes(bitstream.write_align(w))
+
+@test
+fn test_a_table_description_is_refused_in_each_way_it_can_be_wrong() [io]
+    test.case("an accuracy log past the stream's maximum")
+    match zstdfse.read_table_description(bitstream.reader(hex("0f00"), BitsLsbFirst), ZstOffsetStream)
+        Ok(_)  => test.fail("read a table of 2^20 states")
+        Err(f) => test.assert(f.kind == ZstAccuracyLogTooLarge(20, 8))
+
+    test.case("a description that stops in the middle of a count")
+    match zstdfse.read_table_description(bitstream.reader(hex("00"), BitsLsbFirst), ZstLiteralLengthStream)
+        Ok(_)  => test.fail("read a table from one byte")
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+    test.case("zero counts repeated past the alphabet")
+    var fields: [(Int, Int)] = [(0, 4), (1, 5)]
+    for _i in 0..12
+        list.push(fields, (3, 2))
+    match zstdfse.read_table_description(bitstream.reader(bits_of(fields), BitsLsbFirst), ZstOffsetStream)
+        Ok(_)  => test.fail("read a table whose zeros ran past the alphabet")
+        Err(f) => test.assert(zstderror.kind_name(f.kind) == "bad-normalized-counts")
+
+    test.case("an alphabet used up before the counts fill the table")
+    var zeros: [(Int, Int)] = [(0, 4)]
+    for _i in 0..40
+        list.push(zeros, (1, 5))
+        list.push(zeros, (0, 2))
+    match zstdfse.read_table_description(bitstream.reader(bits_of(zeros), BitsLsbFirst), ZstOffsetStream)
+        Ok(_)  => test.fail("read a table that never filled")
+        Err(f) => test.assert(zstderror.kind_name(f.kind) == "bad-normalized-counts")
+
+    test.case("a table built from counts that cannot be right")
+    test.assert(zstdfse.build(ZstOffsetStream, 9, [32]) == Err(fault_at(ZstAccuracyLogTooLarge(9, 8))))
+    test.assert(zstdfse.build(ZstOffsetStream, -1, [1]) == Err(fault_at(ZstBadParameter(-1))))
+    test.assert(zstdfse.build(ZstOffsetStream, 5, [33, -2]) == Err(fault_at(ZstBadNormalizedCounts(33, 32))))
+    test.assert(zstdfse.build(ZstOffsetStream, 5, [16, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == Err(fault_at(ZstBadNormalizedCounts(32, 32))))
+
+fn single_state_weights(n: Int) -> ZstHufWeights
+    zstdlit.weights_of(list.zeros(n))
+
+@test
+fn test_a_literals_header_in_every_size_format() [io]
+    test.case("the names")
+    test.assert(zstdlit.kind_name(ZstRawLiterals) == "raw")
+    test.assert(zstdlit.kind_name(ZstRleLiterals) == "rle")
+    test.assert(zstdlit.kind_name(ZstCompressedLiterals) == "compressed")
+    test.assert(zstdlit.kind_name(ZstTreelessLiterals) == "treeless")
+
+    test.case("the header's length from its first byte")
+    test.assert(zstdlit.header_length(0x00) == 1)
+    test.assert(zstdlit.header_length(0x04) == 2)
+    test.assert(zstdlit.header_length(0x08) == 1)
+    test.assert(zstdlit.header_length(0x0c) == 3)
+    test.assert(zstdlit.header_length(0x02) == 3)
+    test.assert(zstdlit.header_length(0x06) == 3)
+    test.assert(zstdlit.header_length(0x0a) == 4)
+    test.assert(zstdlit.header_length(0x0e) == 5)
+
+    test.case("a header cut short")
+    test.assert(zstdlit.parse_header(bytes.zeros(0), 0) == Err(fault_at(ZstTruncatedFrame)))
+    test.assert(zstdlit.parse_header(hex("0e0000"), 0) == Err(fault_at(ZstTruncatedFrame)))
+
+    test.case("raw literals in the one-, two- and three-byte forms")
+    for n in [0, 31, 32, 4095, 4096, 131072]
+        match zstdlit.parse_header(bytes.concat([zstdlit.raw_header(n), bytes.zeros(n)]), 0)
+            Err(f) => test.fail(f.message())
+            Ok(h)  =>
+                test.assert(h.kind == ZstRawLiterals)
+                test.assert(h.regenerated_size == n)
+                test.assert(h.compressed_size == n)
+                test.assert(h.stream_count == 1)
+
+    test.case("a raw size past 128 KiB is refused")
+    test.assert(zstdlit.parse_header(hex("0cf0ff"), 0) == Err(fault_at(ZstBadLiteralsHeader)))
+
+    test.case("run-length literals have a compressed size of one")
+    match zstdlit.parse_header(hex("5100"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.kind == ZstRleLiterals)
+            test.assert(h.regenerated_size == 10)
+            test.assert(h.compressed_size == 1)
+
+    test.case("compressed literals: one stream, then four streams of 10, 14 and 18 bits")
+    match zstdlit.parse_header(hex("020000"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  => test.assert(h.stream_count == 1)
+    match zstdlit.parse_header(hex("060000"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  => test.assert(h.stream_count == 4)
+    match zstdlit.parse_header(hex("0a" + "12345678"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.header_bytes == 4)
+            test.assert(h.stream_count == 4)
+            test.assert(h.kind == ZstCompressedLiterals)
+    match zstdlit.parse_header(hex("0f" + "00000000"), 0)
+        Err(f) => test.fail(f.message())
+        Ok(h)  =>
+            test.assert(h.header_bytes == 5)
+            test.assert(h.kind == ZstTreelessLiterals)
+
+    test.case("a compressed header that claims more than 128 KiB")
+    test.assert(zstdlit.parse_header(hex("0e" + "ffffffff"), 0) == Err(fault_at(ZstBadLiteralsHeader)))
+
+@test
+fn test_a_huffman_description_and_table_are_refused_in_each_way() [io]
+    test.case("no byte at all")
+    test.assert(zstdlit.read_tree(bytes.zeros(0), 0) == Err(fault_at(ZstTruncatedFrame)))
+
+    test.case("a compressed description longer than the bytes there")
+    test.assert(zstdlit.read_tree(hex("0500"), 0) == Err(fault_at(ZstBadHuffmanTable(0))))
+
+    test.case("a weight above eleven")
+    test.assert(zstdlit.read_tree(hex("81f0"), 0) == Err(fault_at(ZstBadHuffmanTable(0))))
+
+    test.case("weights that all say absent")
+    test.assert(zstdlit.read_tree(hex("8000"), 0) == Err(fault_at(ZstBadHuffmanTable(0))))
+
+    test.case("weights whose remainder is not a power of two")
+    test.assert(zstdlit.read_tree(hex("8131"), 0) == Err(fault_at(ZstBadHuffmanTable(2))))
+
+    test.case("a four-bit description that runs past the bytes")
+    test.assert(zstdlit.read_tree(hex("ff"), 0) == Err(fault_at(ZstBadHuffmanTable(0))))
+
+    test.case("a table from weights that sum short, and from weights that sum over")
+    test.assert(zstdlit.build_tree(zstdlit.weights_of([2, 2, 2])) == Err(fault_at(ZstBadHuffmanTable(3))))
+    let over = ZstHufWeights { weights: [1, 1, 1], max_length: 1 }
+    test.assert(zstdlit.build_tree(over) == Err(fault_at(ZstBadHuffmanTable(2))))
+    test.assert(zstdlit.build_tree(zstdlit.weights_of([1])) == Err(fault_at(ZstBadHuffmanTable(0))))
+
+    test.case("the weights of the two-symbol tree and its table")
+    match zstdlit.build_tree(zstdlit.weights_of([1, 1]))
+        Err(f) => test.fail(f.message())
+        Ok(t)  =>
+            test.assert(t.table_log == 1)
+            test.assert(t.symbols == [0, 1])
+            test.assert(t.lengths == [1, 1])
+
+    test.case("a larger tree assigns the shorter codes to the larger weights")
+    match zstdlit.build_tree(zstdlit.weights_of([2, 2, 2, 1, 1]))
+        Err(f) => test.fail(f.message())
+        Ok(t)  =>
+            test.assert(t.table_log == 3)
+            test.assert(t.symbols == [3, 4, 0, 0, 1, 1, 2, 2])
+            test.assert(t.lengths == [3, 3, 2, 2, 2, 2, 2, 2])
+
+@test
+fn test_a_literals_section_is_decoded_in_each_mode() [io]
+    test.case("run-length literals repeat their byte")
+    match zstdlit.decode(ZstLiteralsHeader { kind: ZstRleLiterals, regenerated_size: 5, compressed_size: 1,
+                                             stream_count: 1, header_bytes: 1 }, hex("ff"), 0, None)
+        Err(f) => test.fail(f.message())
+        Ok(l)  => test.assert(l.data == hex("ffffffffff"))
+
+    test.case("run-length literals with the byte missing")
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstRleLiterals, regenerated_size: 5, compressed_size: 1,
+                                                    stream_count: 1, header_bytes: 1 }, bytes.zeros(0), 0, None)
+                == Err(fault_at(ZstBadLiteralsHeader)))
+
+    test.case("raw literals past the bytes there")
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstRawLiterals, regenerated_size: 5, compressed_size: 5,
+                                                    stream_count: 1, header_bytes: 1 }, hex("0102"), 0, None)
+                == Err(fault_at(ZstBadLiteralsHeader)))
+
+    test.case("a payload that claims more than the bytes there")
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstCompressedLiterals, regenerated_size: 5, compressed_size: 50,
+                                                    stream_count: 1, header_bytes: 3 }, hex("0102"), 0, None)
+                == Err(fault_at(ZstBadLiteralsHeader)))
+
+    test.case("a Huffman stream decodes with a tree given in the section: 'abab' in one stream")
+    // Weights 1,1 (symbols 0 and 1, one bit each); the stream is 1 0 1 0 and its closing bit.
+    let tree = hex("8010")
+    let head = ZstLiteralsHeader { kind: ZstCompressedLiterals, regenerated_size: 4, compressed_size: 3,
+                                   stream_count: 1, header_bytes: 3 }
+    match zstdlit.decode(head, bytes.concat([tree, hex("15")]), 0, None)
+        Err(f) => test.fail(f.message())
+        Ok(l)  =>
+            test.assert(l.data == hex("00010001"))
+            test.assert(l.table != None)
+
+    test.case("and the same section as four streams of one symbol each")
+    let four = ZstLiteralsHeader { kind: ZstCompressedLiterals, regenerated_size: 4, compressed_size: 12,
+                                   stream_count: 4, header_bytes: 3 }
+    let jump = hex("010001000100")
+    match zstdlit.decode(four, bytes.concat([tree, jump, hex("02030203")]), 0, None)
+        Err(f) => test.fail(f.message())
+        Ok(l)  =>
+            test.assert(l.data == hex("00010001"))
+            // A treeless section reuses that table.
+            let treeless = ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 10,
+                                               stream_count: 4, header_bytes: 3 }
+            match zstdlit.decode(treeless, bytes.concat([jump, hex("02030203")]), 0, l.table)
+                Err(f) => test.fail(f.message())
+                Ok(again) => test.assert(again.data == hex("00010001"))
+
+    test.case("a four-stream section too small for its jump table, and with an impossible split")
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 4,
+                                                    stream_count: 4, header_bytes: 3 }, hex("01020304"), 0, l_table())
+                == Err(fault_at(ZstBadLiteralsHeader)))
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 10,
+                                                    stream_count: 4, header_bytes: 3 }, hex("090009000900" + "01020304"), 0, l_table())
+                == Err(fault_at(ZstBadLiteralsHeader)))
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 10,
+                                                    stream_count: 4, header_bytes: 3 }, hex("010001000100" + "01020304"), 0, l_table())
+                == Err(fault_at(ZstBadLiteralsHeader)))
+
+    test.case("a stream with no closing bit, and one whose bits are left over")
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 1,
+                                                    stream_count: 1, header_bytes: 3 }, hex("00"), 0, l_table())
+                == Err(fault_at(ZstBadBitstream("literals"))))
+    test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 1,
+                                                    stream_count: 1, header_bytes: 3 }, hex("07"), 0, l_table())
+                == Err(fault_at(ZstBadBitstream("literals"))))
+
+fn l_table() -> ?ZstHufTable
+    match zstdlit.build_tree(zstdlit.weights_of([1, 1]))
+        Ok(t)  => Some(t)
+        Err(_) => None
+
+@test
+fn test_the_code_tables_answer_minus_one_outside_their_range() [io]
+    test.assert(zstdseq.literal_length_baseline(-1) == -1)
+    test.assert(zstdseq.literal_length_baseline(36) == -1)
+    test.assert(zstdseq.literal_length_extra_bits(36) == -1)
+    test.assert(zstdseq.match_length_baseline(53) == -1)
+    test.assert(zstdseq.match_length_extra_bits(53) == -1)
+    test.case("every literal length code, against RFC 8878's table")
+    let bases = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
+                 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+    let extra = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+                 12, 13, 14, 15, 16]
+    for code in 0..36
+        test.assert(zstdseq.literal_length_baseline(code) == bases[code])
+        test.assert(zstdseq.literal_length_extra_bits(code) == extra[code])
+    test.case("every match length code, against RFC 8878's table")
+    let mbases = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387,
+                  32771, 65539]
+    let mextra = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    for code in 0..32
+        test.assert(zstdseq.match_length_baseline(code) == code + 3)
+        test.assert(zstdseq.match_length_extra_bits(code) == 0)
+    for i in 0..21
+        test.assert(zstdseq.match_length_baseline(32 + i) == mbases[i])
+        test.assert(zstdseq.match_length_extra_bits(32 + i) == mextra[i])
+
+@test
+fn test_the_repeat_offsets_move_the_way_the_rfc_says() [io]
+    let h = ZstOffsetHistory { first: 5, second: 6, third: 7 }
+    test.case("a real distance becomes the most recent")
+    match zstdseq.resolve_offset(h, 20, 3)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 17 and r.history == ZstOffsetHistory { first: 17, second: 5, third: 6 })
+    test.case("with literals, 1 2 3 name the first, second and third")
+    match zstdseq.resolve_offset(h, 1, 3)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 5 and r.history == h)
+    match zstdseq.resolve_offset(h, 2, 3)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 6 and r.history == ZstOffsetHistory { first: 6, second: 5, third: 7 })
+    match zstdseq.resolve_offset(h, 3, 3)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 7 and r.history == ZstOffsetHistory { first: 7, second: 5, third: 6 })
+    test.case("without literals they shift: second, third, first less one")
+    match zstdseq.resolve_offset(h, 1, 0)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 6 and r.history == ZstOffsetHistory { first: 6, second: 5, third: 7 })
+    match zstdseq.resolve_offset(h, 2, 0)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 7 and r.history == ZstOffsetHistory { first: 7, second: 5, third: 6 })
+    match zstdseq.resolve_offset(h, 3, 0)
+        Err(f) => test.fail(f.message())
+        Ok(r)  => test.assert(r.offset == 4 and r.history == ZstOffsetHistory { first: 4, second: 5, third: 6 })
+    test.case("first less one is zero when the first is one")
+    test.assert(zstdseq.resolve_offset(zstdseq.start_history(), 3, 0) == Err(fault_at(ZstZeroOffset)))
+
+@test
+fn test_the_window_is_a_ring_that_fills_and_wraps() [io]
+    test.case("a window smaller than the format's minimum is raised to it")
+    test.assert(zstdseq.window(10).size == 1024)
+
+    test.case("literals fill it, and past its size only the last bytes stay")
+    var w = zstdseq.window(1024)
+    var text = bytes.zeros(3000)
+    for i in 0..3000
+        bytes.set_u8(text, i, i % 251)
+    match zstdseq.emit_literals(var w, text, 0, 3000)
+        Err(f) => test.fail(f.message())
+        Ok(e)  =>
+            test.assert(e.window.produced == 3000)
+            test.assert(zstdseq.reach(e.window) == 1024)
+            test.assert(zstdseq.tail(e.window, 4) == bytes.slice(text, 2996, 3000))
+            test.assert(bytes.len(zstdseq.tail(e.window, 5000)) == 1024)
+            test.assert(zstdseq.tail(e.window, 1024) == bytes.slice(text, 1976, 3000))
+            test.assert(bytes.len(zstdseq.tail(e.window, -3)) == 0)
+
+    test.case("a match across the wrap copies byte by byte, so an offset of one repeats")
+    var v = zstdseq.window(1024)
+    match zstdseq.emit_literals(var v, text, 0, 1020)
+        Err(f) => test.fail(f.message())
+        Ok(e1)  =>
+            var v2 = e1.window
+            match zstdseq.execute(var v2, zstdseq.sequence(2, 12, 1), bytes.from_str("xy"), 0)
+                Err(f) => test.fail(f.message())
+                Ok(e2) =>
+                    test.assert(e2.out == bytes.from_str("xyyyyyyyyyyyyy"))
+                    test.assert(e2.literals_at == 2)
+                    test.assert(zstdseq.tail(e2.window, 3) == bytes.from_str("yyy"))
+
+    test.case("a prefix larger than the window keeps its tail")
+    let primed = zstdseq.window_of(text, 1024)
+    test.assert(primed.produced == 3000)
+    test.assert(zstdseq.tail(primed, 4) == bytes.slice(text, 2996, 3000))
+
+    test.case("faults: not enough literals, a zero offset, an offset past the window")
+    var x = zstdseq.window(1024)
+    test.assert(zstdseq.execute(var x, zstdseq.sequence(5, 3, 1), bytes.from_str("ab"), 0) == Err(fault_at(ZstLiteralsNotConsumed(5, 2))))
+    test.assert(zstdseq.execute(var x, zstdseq.sequence(0, 3, 0), bytes.zeros(0), 0) == Err(fault_at(ZstZeroOffset)))
+    test.assert(zstdseq.execute(var x, zstdseq.sequence(1, 3, 3), bytes.from_str("a"), 0) == Err(fault_at(ZstOffsetTooLarge(3, 1))))
+    test.assert(zstdseq.emit_literals(var x, bytes.from_str("ab"), 1, 5) == Err(fault_at(ZstLiteralsNotConsumed(6, 2))))
+
+@test
+fn test_sequences_are_decoded_from_the_backward_stream() [io]
+    let t = zstdfse.start_tables()
+    test.case("a stream with no bits left for its states")
+    test.assert(zstdseq.decode_sequences(t, zstdseq.start_history(), hex("01"), 0, 1, 1)
+                == Err(fault_at(ZstBadBitstream("sequences"))))
+    test.case("a run-length table naming a code outside its alphabet")
+    let wild = zstdfse.with_table(t, zstdfse.rle_table(ZstOffsetStream, 40))
+    test.assert(zstdseq.decode_sequences(wild, zstdseq.start_history(), hex("000001"), 0, 3, 1)
+                == Err(fault_at(ZstBadBitstream("sequences"))))
+
+@test
+fn test_xxh64_agrees_with_an_independent_implementation() [io]
+    test.case("seed zero, at every length that takes a different path")
+    // Computed with the algorithm written out separately in tests/vectors.py.
+    test.assert(zstdxxh.as_unsigned_text(zstdxxh.hash(bytes.from_str("abc"))) == "4952883123889572249")
+    test.assert(zstdxxh.as_unsigned_text(zstdxxh.hash(bytes.from_str("a"))) == "15154266338359012955")
+    test.assert(zstdxxh.as_unsigned_text(zstdxxh.hash(bytes.zeros(0))) == "17241709254077376921")
+    test.assert(zstdxxh.as_unsigned_text(zstdxxh.hash(bytes.from_str("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"))) == "15348281045354878112")
+    test.assert(zstdxxh.stripe_bytes() == 32)
+    test.assert(zstdxxh.truncate32(zstdxxh.hash(bytes.from_str("abc"))) == 2910259609)
+
+    test.case("a hash fed in pieces is the hash of the whole")
+    let whole = bytes.from_str("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    for step in [1, 3, 31, 32, 33, 62]
+        var h = zstdxxh.start(0)
+        var at = 0
+        while at < bytes.len(whole)
+            var hi = at + step
+            if hi > bytes.len(whole)
+                hi = bytes.len(whole)
+            h = zstdxxh.feed(h, bytes.slice(whole, at, hi))
+            at = hi
+        test.assert(zstdxxh.finish(h) == zstdxxh.hash(whole))
+    test.case("finishing does not disturb the state")
+    let h = zstdxxh.feed(zstdxxh.start(0), whole)
+    test.assert(zstdxxh.finish(h) == zstdxxh.finish(h))
+    test.case("a seed changes the hash")
+    test.assert(zstdxxh.finish(zstdxxh.feed(zstdxxh.start(1), whole)) != zstdxxh.hash(whole))
+
+@test
+fn test_a_dictionary_buffer_is_refused_where_it_is_cut() [io]
+    test.case("magic and nothing after it")
+    test.assert(zstddict.parse(hex("37a430ec")) == Err(fault_at(ZstBadDictionary)))
+    test.case("magic and an identifier")
+    test.assert(zstddict.parse(hex("37a430ec" + "01000000")) == Err(fault_at(ZstBadDictionary)))
+    test.case("every longer cut of a real dictionary is refused or is a shorter content")
+    let full = trained()
+    var refused = 0
+    for n in 8..400
+        match zstddict.parse(bytes.slice(full, 0, n))
+            Err(f) =>
+                test.assert(f.kind == ZstBadDictionary)
+                refused = refused + 1
+            Ok(_)  => test.assert(true)
+    test.assert(refused > 100)
+    test.case("a buffer without the magic is content")
+    test.assert(zstddict.id_of(hex("0102")) == 0)
+    test.assert(zstddict.magic() == 3962610743)
+
+fn trained() -> Bytes
+    hex("37a430ec921000001610f0ec1c000000bc90294999647ac6d87befbdf7de3be3070000000ca0606838000004008000040f8e18001c080c0020d5bc742c08000000105a14000000000010008c16360000500000009489874b4dda01000000000000000000000000010000000400000008000000223a20747275652c202273636f7265223a2037303637372c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a2033342c20226e616d65223a202275736572353431222c2022656d61696c223a202275736572333635406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2033303035362c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203132332c20226e616d65223a2022757365723533222c2022656d61696c223a202275736572323734406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2035333337372c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203231342c20226e616d65223a202275736572353239222c2022656d61696c223a202275736572373436406578616d706c652e6f7267222c2022616374697665223a2066616c73652c202273636f7265223a2035343337352c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203239312c20226e616d65223a20227573657236373531406578616d706c652e6f7267222c2022616374697665223a2066616c73652c202273636f7265223a2039323939332c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203139382c20226e616d65223a2022757365723534222c2022656d61696c223a202275736572353836406578616d706c652e6f7267222c2022616374697665223a2066616c73652c202273636f7265223a2031333232312c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a2032382c20226e616d65223a202275736572313135222c2022656d61696c223a202275736572373630406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2037313532302c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a2035312c20226e616d65223a202275736572323439222c2022656d61696c223a202275736572383538406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2033323235342c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203134332c20226e616d65223a202275736572393238222c2022656d61696c223a202275736572313838406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a20323038322c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a2039392c20226e616d65223a202275736572343133222c2022656d61696c223a202275736572333839406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2037383536392c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203135322c20226e616d65223a202275736572373734222c2022656d61696c223a202275736572343030406578616d706c652e6f7267222c2022616374697665223a20747275652c202273636f7265223a2035303035362c202274616773223a205b22616c706861222c202262657461222c202267616d6d61225d7d7b226964223a203235352c20226e616d65223a2022757365723536222c2022656d61696c223a20227573657233333240")
+
+struct Broken
+    why: Str
+
+impl Read[] for Broken
+    fn read(self, n: Int) -> Result<Bytes, IoError> []
+        Err(IoOther(self.why))
+
+@test
+fn test_read_all_reports_a_failed_stream_and_a_cut_frame() [io]
+    test.case("a stream that fails underneath")
+    match zstddec.read_all(Broken { why: "reset" })
+        Ok(_)  => test.fail("read a broken stream")
+        Err(f) => test.assert(f.kind == ZstSourceFailed(IoOther("reset")))
+
+    test.case("a stream that ends in the middle of a frame")
+    match zstddec.read_all(Buffer.from_bytes(bytes.to_byte_list(hex("28b52ffd"))))
+        Ok(_)  => test.fail("read a cut frame")
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+    test.case("a corrupt stream stops the pump at the fault")
+    match zstddec.read_all(Buffer.from_bytes(bytes.to_byte_list(hex("6761726261676521"))))
+        Ok(_)  => test.fail("read garbage")
+        Err(f) => test.assert(f.kind == ZstBadMagic)
+
+    test.case("a good stream")
+    match zstdenc.compress(bytes.from_str("pumped"), zstdenc.balanced())
+        Err(f) => test.fail(f.message())
+        Ok(z)  =>
+            match zstddec.read_all(Buffer.from_bytes(bytes.to_byte_list(z)))
+                Err(f) => test.fail(f.message())
+                Ok(b)  => test.assert(bytes.to_str(b) == "pumped")
+
+@test
+fn test_the_decoder_configuration_and_the_skippable_stream() [io]
+    test.case("a negative output bound means none")
+    test.assert(zstddec.limit_of(zstddec.with_limit(zstddec.decoder(), -5)) == -1)
+
+    test.case("a window limit under 1 KiB fails the decoder at once")
+    let low = zstddec.with_window_limit(zstddec.decoder(), 100)
+    test.assert(zstddec.error(low) == Some(fault_at(ZstBadParameter(100))))
+    test.assert(zstddec.finish(low) == Err(fault_at(ZstBadParameter(100))))
+
+    test.case("a strict decoder accepts exactly one frame and then waits for nothing")
+    match zstdenc.compress(bytes.from_str("one"), zstdenc.balanced())
+        Err(f) => test.fail(f.message())
+        Ok(z)  =>
+            let strict = zstddec.with_strict(zstddec.decoder())
+            let (next, out) = zstddec.feed(strict, z)
+            test.assert(bytes.to_str(out) == "one")
+            test.assert(zstddec.is_done(next))
+            let (again, none) = zstddec.feed(next, bytes.zeros(0))
+            test.assert(bytes.len(none) == 0)
+            test.assert(zstddec.error(again) == None)
+
+    test.case("a skippable frame arriving a byte at a time is kept whole")
+    match zstdenc.skippable_frame(3, bytes.from_str("0123456789"))
+        Err(f) => test.fail(f.message())
+        Ok(s)  =>
+            var d = zstddec.decoder()
+            for i in 0..bytes.len(s)
+                let (next, _out) = zstddec.feed(d, bytes.slice(s, i, i + 1))
+                d = next
+                test.assert(zstddec.error(d) == None)
+            test.assert(zstddec.is_done(d))
+            test.assert(zstddec.frames_done(d) == 1)
+            test.assert(zstddec.total_in(d) == 18)
+            match zstddec.last_skippable(d)
+                None    => test.fail("lost")
+                Some(k) => test.assert(k.tag == 3 and bytes.len(k.content) == 10)
+
+    test.case("a header is inspected without decoding anything")
+    match zstddec.declared_size(hex("28b52ffd" + "20" + "64"))
+        Err(f) => test.fail(f.message())
+        Ok(n)  => test.assert(n == 100)
+    test.assert(kind_of(zstddec.decompress(hex("28b52ffd0000"))) == "truncated-frame")
+
+@test
+fn test_a_compressed_block_may_carry_literals_and_no_sequences() [io]
+    test.case("one literal and a sequence count of zero")
+    // magic, descriptor and window byte; a last compressed block of three bytes:
+    // a raw literals header for one byte, the byte, and the count 0.
+    match zstddec.decompress(hex("28b52ffd0000" + "1d0000" + "087800"))
+        Err(f) => test.fail(f.message())
+        Ok(b)  => test.assert(bytes.to_str(b) == "x")
+    test.case("a frame cut after its descriptor")
+    match zstdframe.parse_header(hex("28b52ffd0300"), 0)
+        Ok(_)  => test.fail("parsed a cut header")
+        Err(f) => test.assert(f.kind == ZstTruncatedFrame)
+
+@test
+fn test_the_bounded_table_functions_and_the_backward_reader_are_public() [io]
+    test.case("a table description read with the Huffman weights' bounds")
+    // Half a description: an accuracy log and one count, then the bytes end.
+    var fields: [(Int, Int)] = [(0, 4), (17, 5)]
+    match zstdfse.read_bounded(bitstream.reader(bits_of(fields), BitsLsbFirst), ZstLiteralLengthStream, 6, 11)
+        Err(f) => test.assert(zstderror.kind_name(f.kind) == "truncated-frame" or zstderror.kind_name(f.kind) == "bad-normalized-counts")
+        Ok(_)  => test.fail("read half a table")
+    test.assert(zstdfse.read_bounded(bitstream.reader(hex("0f00"), BitsLsbFirst), ZstLiteralLengthStream, 6, 11)
+                == Err(fault_at(ZstAccuracyLogTooLarge(20, 6))))
+
+    test.case("a table built with the bounds the caller names")
+    test.assert(zstdfse.build_bounded(ZstLiteralLengthStream, 7, [128], 6, 11) == Err(fault_at(ZstAccuracyLogTooLarge(7, 6))))
+    match zstdfse.build_bounded(ZstLiteralLengthStream, 5, [32], 6, 11)
+        Err(f) => test.fail(f.message())
+        Ok(t)  => test.assert(t.symbols == list.zeros(32))
+    test.assert(zstdfse.build_bounded(ZstLiteralLengthStream, 5, [16, 16, 0, 0], 6, 1) == Err(fault_at(ZstBadNormalizedCounts(32, 32))))
+
+    test.case("a backward stream starts below its closing bit and reads toward the front")
+    let stream = hex("a50b")
+    test.assert(zstdrev.start(stream, 0, 2) == 11)
+    test.assert(zstdrev.peek(stream, 0, 11, 3) == 3)
+    test.assert(zstdrev.peek(stream, 0, 8, 8) == 0xa5)
+    test.assert(zstdrev.peek(stream, 0, 4, 8) == 0x50)
+    test.assert(zstdrev.peek(stream, 0, 0, 8) == 0)
+    test.assert(zstdrev.start(stream, 0, 0) == -1)
+    test.assert(zstdrev.start(hex("00"), 0, 1) == -1)

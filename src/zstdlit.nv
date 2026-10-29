@@ -33,9 +33,13 @@
 // THE CODED STREAMS ARE READ BACKWARD.  Like the sequence streams, and
 // for the same reason: the encoder wrote them back to front so the
 // decoder can find the first symbol without knowing the total length.
-// bitstream-nv has no backward order yet, so `decode` takes the bytes
-// and answers the literals, and no bit reader appears in this module's
-// signatures.  The README says what changes when that order lands.
+// The bit-reader package has no backward order, so `zstdrev` reads them
+// and `decode` takes the bytes of the section and answers the literals.
+
+use zstderror
+use zstdfse
+use zstdrev
+use bitstream
 
 // Where a block's literals come from.
 //
@@ -45,11 +49,6 @@
 // fn main() [io]
 //     println("${zstdlit.kind_name(ZstRawLiterals)}")       // raw
 // ```
-use zstderror
-use zstdfse
-use zstdrev
-use bitstream
-
 pub enum ZstLiteralsKind
     // Type 0: the section's bytes are the literals, uncompressed.
     ZstRawLiterals
@@ -206,6 +205,23 @@ pub fn parse_header(src: Bytes, at: Int) -> Result<ZstLiteralsHeader, ZstFault>
     Ok(ZstLiteralsHeader { kind: kind, regenerated_size: regenerated,
                            compressed_size: (value >> (4 + width)) & mask,
                            stream_count: streams, header_bytes: length })
+
+// The header of a raw literals section of `size` bytes: the inverse of
+// `parse_header` for the raw kind. One byte up to 31 literals, two up to
+// 4,095, three above that.
+//
+// ```novo
+// use zstdlit
+//
+// fn main() [io]
+//     println("${bytes.len(zstdlit.raw_header(5000))}")     // 3
+// ```
+pub fn raw_header(size: Int) -> Bytes
+    if size < 32
+        return bytes.u8(size << 3)
+    if size < 4096
+        return bytes.u16_le((size << 4) | 4)
+    bytes.slice(bytes.u32_le((size << 4) | 12), 0, 3)
 
 // The most literals one block may produce: 128 KiB.
 //

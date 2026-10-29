@@ -1,29 +1,16 @@
-// zstdxxh.nv — XXH64, because a Zstandard frame's `Content_Checksum` is
-// one and nothing on this registry publishes the algorithm yet.
+// zstdxxh.nv — XXH64, the hash a Zstandard frame's `Content_Checksum`
+// is made from.
 //
-// WHY IT IS A MODULE HERE AND NOT A DEPENDENCY
+// XXH64 is a non-cryptographic hash chosen for throughput, not a CRC. It
+// detects accidental corruption very well, and an adversary who can
+// choose the bytes can produce a collision. RFC 8878 section 3.1.1.4
+// uses it as an integrity check against a failing disk or a truncated
+// download.
 //
-// Searched the registry before writing it: there is no xxhash package.
-// crc-nv publishes CRC-32 and its relatives, which are a different
-// family with a different purpose — a CRC detects burst errors on a
-// wire, and XXH64 is a non-cryptographic *hash* chosen for throughput.
-// So the algorithm lives here, spelled `ZstXxh64` and `zstdxxh`, and
-// the package's report asks for an `xxhash-nv` row on the grid: lz4-nv
-// needs XXH32 for exactly the same reason, and two copies of one
-// algorithm family on one registry is a duplication with a fix.
-//
-// XXH64 IS NOT A CHECKSUM IN THE CRC SENSE, and a reader should know
-// which promise they are getting.  It detects accidental corruption
-// very well and is not a cryptographic hash: an adversary who can
-// choose the bytes can produce a collision.  A Zstandard frame's
-// checksum is an integrity check against a failing disk or a truncated
-// download, and RFC 8878 § 3.1.1.4 says exactly that much.
-//
-// THE FRAME STORES ONLY THE LOW 32 BITS.  The trailer is four bytes,
-// not eight, and they are the low half of the 64-bit value in
-// little-endian order — which is why `truncate32` exists and why a
-// reader comparing this package's output against `zstd -l` has to do
-// the same truncation before the numbers agree.
+// The frame stores only the low 32 bits. The trailer is four bytes, the
+// low half of the 64-bit value in little-endian order, so a caller
+// comparing against `zstd -l` applies `truncate32` before the numbers
+// agree.
 //
 // EVERY OPERATION HERE WRAPS.  XXH64 is defined over 64-bit unsigned
 // arithmetic and this language's `Int` is 64-bit and signed, so the

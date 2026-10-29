@@ -5,11 +5,6 @@ Zstandard is a lossless compression format, specified in
 as gzip's best settings while decompressing several times faster. This package
 reads and writes it in novo-lang, and performs no input or output itself.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
-
 ## What Zstandard is
 
 A Zstandard **file** is one or more *frames*, back to back (RFC 8878
@@ -56,24 +51,29 @@ novo pkg add zstd-nv
 
 ```novo
 use std.bytes
+use zstdenc
 use zstddec
 
 fn main() [io]
-    match zstddec.decompress(bytes.from_hex("28b52ffd200001 0000") ?? bytes.zeros(0))
+    let text = bytes.from_str("hello, hello, hello, hello hello hello world")
+    match zstdenc.compress(text, zstdenc.balanced())
         Err(f) => println(f.message())
-        Ok(b)  => println("${bytes.len(b)} byte(s)")
-                  // : 0 byte(s)
+        Ok(frame) =>
+            println("${bytes.len(frame)} bytes")
+            // : 33 bytes
+            match zstddec.decompress(frame)
+                Err(f) => println(f.message())
+                Ok(back) => println(bytes.to_str(back))
+                // : hello, hello, hello, hello hello hello world
 ```
 
 Build and test with:
 
 ```
 novo pkg build                  # type- and effect-check the package
-novo test --isolate tests/zstddec_tests.nv
+novo test                       # the suites under tests/
+bash tests/coverage.sh          # line coverage of src/
 ```
-
-Today `novo test` fails on purpose: every assertion reaches
-`not implemented: zstd-nv.<module>.<fn>`.
 
 ## What the package contains
 
@@ -87,6 +87,7 @@ Today `novo test` fails on purpose: every assertion reaches
 | `zstdseq` | The sequences: the code-to-baseline tables, the repeated-offset history, the window, and executing a sequence against it. |
 | `zstddict` | Dictionaries: the container format, the raw-content form, and the identifier. |
 | `zstdxxh` | XXH64, which the content checksum uses. |
+| `zstdrev` | Reading a bit stream backward, which the Huffman literals and the sequences need. |
 | `zstderror` | `ZstFault` with the position it happened at, and the two questions `is_incomplete` and `is_corrupt`. |
 
 No function in this package opens a file, reads a clock or waits for anything.
@@ -132,15 +133,17 @@ alone.
    tables every later block might reference.
 2. **Bytes a `feed` returned are not yet known to be correct.** The content
    checksum is in the trailer, so a streaming decoder cannot verify as it goes.
-   Only a successful `finish` says the content was what the encoder wrote. A
-   caller who cannot tolerate that uses `zstddec.decompress`, which buffers.
+   A checksum that does not match is recorded when the trailer arrives, and
+   only a decoder that `zstddec.error` and `zstddec.finish` both pass has
+   produced the content the encoder wrote. A caller who cannot tolerate that
+   uses `zstddec.decompress`, which buffers.
 3. **You decide the window size, not the file.** A frame header can ask for up
    to 3.75 GiB, and there is no decoding with less history than it asks for.
    `zstddec.decoder()` starts at 8 MiB, the size RFC 8878 section 3.1.1.1.2 says
    a decoder should support. A frame that asks for more is
    `ZstWindowTooLarge(wanted, allowed)`, carrying both numbers, so a caller can
    raise the limit deliberately and retry. `zstddec.with_window_limit` raises
-   it.
+   it. The window is allocated as the frame produces content.
 4. **The output limit is a second, separate bound.** A frame can decompress to
    far more than it declares. `zstddec.with_limit` sets that bound, and it is
    unbounded by default.
@@ -155,13 +158,19 @@ alone.
    seek-table convention usable: the frame that makes a 40 GiB archive randomly
    addressable is a skippable frame with tag 14.
 7. **`zstddec.with_strict` is off by default**, so trailing bytes after the last
-   frame are accepted. Turning it on makes them `ZstTrailingBytes`.
-8. **Every public type and variant in this package starts `Zst`.** Type and
+   frame are accepted. Turning it on accepts one Zstandard frame, optionally
+   after skippable frames, and makes every byte after it `ZstTrailingBytes`.
+8. **A dictionary is supplied by the caller.** A frame names the identifier of
+   the dictionary it was compressed with, and the decoder does not look one up.
+   `zstddec.with_dictionary` takes it before the first `feed`. A frame whose
+   blocks are all raw or run-length decodes without it; the first compressed
+   block of a frame that names a dictionary the caller did not supply is
+   `ZstDictionaryMissing`.
+9. **Every public type and variant in this package starts `Zst`.** Type and
    variant names are unique across a whole program, dependencies included, so
    two packages that both declared `Frame` could not be used together. `Frame`,
    `Block`, `Window`, `Sequence` and `Error` are all names another package will
-   want, so this one takes none of them. It is also why the faults are
-   `ZstTruncatedFrame` and `ZstChecksumMismatch` rather than the short nouns.
+   want, so this one takes none of them.
 
 Every fault carries a `ZstWhere`: which frame, which block, and the byte offset.
 The fault kinds are `ZstBadMagic`, `ZstReservedBitSet`, `ZstWindowTooLarge`,
@@ -170,32 +179,32 @@ The fault kinds are `ZstBadMagic`, `ZstReservedBitSet`, `ZstWindowTooLarge`,
 `ZstAccuracyLogTooLarge`, `ZstBadNormalizedCounts`, `ZstNoPreviousFseTable`,
 `ZstOffsetTooLarge`, `ZstZeroOffset`, `ZstLiteralsNotConsumed`,
 `ZstChecksumMismatch`, `ZstDictionaryMissing`, `ZstBadDictionary`,
-`ZstTruncatedFrame`, `ZstTrailingBytes`, `ZstSourceFailed`, `ZstBadParameter`
-and `ZstUnsupported`.
+`ZstTruncatedFrame`, `ZstTrailingBytes`, `ZstSourceFailed`, `ZstBadParameter`,
+`ZstUnsupported` and `ZstBadBitstream`.
 
 ## What the encoder does
 
-The decoder has an oracle: RFC 8878 says what a frame means, and the reference
-implementation's corpus says whether this one agrees. An encoder has no such
-target. Any frame the reference decoder reads is a *correct* frame; whether it
-is a *good* one is a question about ratio, which the reference encoder answers
-with about forty thousand lines this package does not reproduce.
-
-The promise is therefore bounded, and the bounds are in the signatures.
+Any frame the reference decoder reads is a correct frame. Whether it is a small
+one depends on the match finder and the entropy coding, which the reference
+encoder spends tens of thousands of lines on. This encoder is deliberately
+simple, and the table says where.
 
 | | |
 | --- | --- |
-| Threads | one. Nothing in this package spawns anything. |
-| Match finder | one greedy hash chain: hash three bytes, walk, take the first match long enough. Not lazy, not optimal-parsing, and no repeated-offset search. |
-| Block splitting | fixed-size blocks, set with `with_block_size`. No content-aware splitting. |
-| Entropy coding | Huffman literals and FSE sequences, using the predefined distributions unless the block's own statistics clearly beat them. |
-| Window | never above 8 MiB, even at level 22, so every conforming decoder can read what this writes. |
+| Threads | One. Nothing in this package starts a task. |
+| Match finder | A greedy hash chain over four-byte hashes. It takes the longest match among the first few candidates and does not search for repeated offsets. |
+| Block splitting | Fixed-size blocks, set with `with_block_size`. No content-aware splitting. |
+| Block types | A block whose bytes are all equal is written as a run. A block that does not shrink is written raw. |
+| Entropy coding | Literals are stored raw. Sequences use the three predefined distributions of RFC 8878 section 3.1.1.3.2.2. No Huffman table or FSE table is written. |
+| Window | 512 KiB at level 1, up to 8 MiB at level 22, never above 8 MiB, so every conforming decoder can read what this writes. |
+| Dictionary | The dictionary's content is history the matches may reach. Its tables are not used. |
 
 `ZstLevel` runs from 1 to 22 because that is what every caller and every wire
-format expects. It changes the window size, the hash table size and how far
-along a chain the matcher walks. It does not switch match finders, because there
-is only one. A caller asking for level 19 gets a valid frame that is measurably
-larger than the reference encoder's level 19.
+format expects. It changes the window size, the hash table size and how many
+candidates a match search walks. It does not switch match finders, because there
+is only one. On word text of 3000 bytes the frame is about 1.5 times the size the
+reference tool gives at the same level: 1209 bytes against 790 at level 3, and
+980 against 677 at level 19.
 
 ## What is specification and what is this package's choice
 
@@ -214,18 +223,6 @@ skippable frame.
 
 ## What is not included
 
-- **A backward bit reader in the public interface.** The three sequence streams
-  and the Huffman-coded literals are read backward, from the last byte of their
-  section down past a sentinel one-bit. The bit-reader package this one depends
-  on reads forward, low bits first, which is exactly what RFC 8878
-  section 4.1.1's table description needs, and `zstdfse.read_table_description`
-  takes and answers its reader. The backward reads stay below this package's
-  public surface: `zstdseq.decode_sequences` takes bytes and answers sequences,
-  and `zstdlit.decode` takes bytes and answers literals. No second bit reader is
-  declared here. When the dependency grows a backward order and a constructor
-  that starts at the end of a byte range, those two functions gain a
-  reader-in-reader-out form beside the whole-section one, and nothing about this
-  package's shape changes.
 - **A build for a microcontroller with no heap allocator.** A Zstandard window
   is 1 KiB at the format's minimum and 8 MiB at the size a decoder is expected
   to manage, and the literals buffer is another 128 KiB per block. That is not a
@@ -233,42 +230,35 @@ skippable frame.
 - **A cyclic redundancy check.** Zstandard specifies XXH64, and a CRC is a
   different family chosen for different reasons.
 - **More than one remembered skippable frame.**
-- **A lazy or optimal-parsing match finder.** See "What the encoder does".
+- **A lazy or optimal-parsing match finder, or Huffman-coded literals in the
+  encoder.** See "What the encoder does".
 
 ## Related packages
 
 - bitstream-nv supplies the forward, low-bit-first reader that
   `zstdfse.read_table_description` uses. It is the only dependency.
 - [xxhash-nv](https://novo-lang.org/packages/xxhash-nv) publishes XXH32 and
-  XXH64. `zstdxxh` here is a private XXH64 written because no such package
-  existed when this one was designed, and it can be replaced by that dependency.
+  XXH64. `zstdxxh` here is a private XXH64 that can be replaced by that
+  dependency.
 - [lz4-nv](https://novo-lang.org/packages/lz4-nv) is the fast compressor on the
-  registry that does build for a microcontroller, and it makes that claim for a
-  bootloader.
+  registry that builds for a microcontroller.
 - [flate-nv](https://novo-lang.org/packages/flate-nv) is DEFLATE, gzip and zlib.
 
-## The reference implementation
+## Tests
 
-[zstd](https://github.com/facebook/zstd), with RFC 8878 as its format
-specification. The reference decode corpus is the oracle: when the bodies land,
-every frame in it is decoded and its decoded size and checksum compared, as a
-generated run beside the three suites in `tests/`.
+The reference implementation is [zstd](https://github.com/facebook/zstd), with
+RFC 8878 as its format specification. These suites check the package against it.
 
-## Implementation status
-
-Every function is a `todo()`. Every type is declared.
-
-| Module | Implemented |
+| Suite | What it asserts |
 | --- | --- |
-| `zstddec` — `ZstDecoder`, `ZstSkippable` and their twenty functions | no |
-| `zstdenc` — `ZstLevel`, `ZstEncoder` and their nineteen functions | no |
-| `zstdframe` — `ZstFrameKind`, `ZstFrameHeader`, `ZstBlockKind`, `ZstBlockHeader` and their eighteen functions | no |
-| `zstdlit` — `ZstLiteralsKind`, `ZstLiteralsHeader`, `ZstHufWeights`, `ZstHufRead`, `ZstHufTable`, `ZstLiterals` and their thirteen functions | no |
-| `zstdfse` — `ZstSeqStream`, `ZstFseMode`, `ZstSeqModes`, `ZstFseTable`, `ZstFseRead`, `ZstFseStep`, `ZstSeqTables`, `ZstSeqCount` and their eighteen functions | no |
-| `zstdseq` — `ZstSequence`, `ZstOffsetHistory`, `ZstOffsetResolved`, `ZstWindow`, `ZstExecuted`, `ZstSequences` and their seventeen functions | no |
-| `zstddict` — `ZstDict` and its six functions | no |
-| `zstdxxh` — `ZstXxh64` and its seven functions | no |
-| `zstderror` — `ZstWhere`, `ZstFaultKind`, `ZstFault` and their six functions | no |
+| `vectors_tests.nv` | Frames the reference tool wrote decode to their input, whole and in chunks of 1, 7 and 1000 bytes. The input's length and XXH64 come from an independent implementation. |
+| `zstdenc_tests.nv` | Frames this encoder wrote are accepted by `zstd -d` and decode to their input, and the encoder still writes those bytes. Round trips cover sizes, levels, block sizes and chunking. |
+| `hostile_tests.nv` | Frames built to be wrong in one way each get the named fault, and no prefix or single-byte change of a good frame stops the decoder. |
+| `units_tests.nv`, `zstdframe_tests.nv`, `zstdentropy_tests.nv`, `zstddec_tests.nv` | The code tables, header formats, fault names and decoder contract, with values read off RFC 8878. |
+
+`tests/vectors.py`, `tests/encoder.py` and `tests/hostile.py` regenerate three of
+the suites and need `zstd` on the path. `tests/coverage.sh` measures line
+coverage of `src/`.
 
 ## Licence
 

@@ -1,15 +1,13 @@
 [package]
 name        = "zstd-nv"
-version     = "0.0.3"
-description = "RFC 8878 Zstandard, decoder first, with nothing performed: a feed-and-drain frame decoder over a window the caller sizes, the literals section in all four of its Huffman modes, FSE tables built from their normalised counts, the three sequence streams executed against that window, skippable frames, dictionaries as a value the caller supplies, and the content checksum over XXH64.  The encoder is declared single-threaded and single-level, and the README says so rather than implying otherwise.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "RFC 8878 Zstandard with nothing performed: a feed-and-drain frame decoder over a window the caller sizes, the literals section in all four of its modes, FSE tables built from their normalised counts, the three sequence streams executed against that window, skippable frames, dictionaries as a value the caller supplies, and the content checksum over XXH64.  The encoder is single-threaded, writes raw literals and the predefined sequence tables, and the README says so."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# `experimental` because no program outside this repository has used the
+# package yet; the decoder is checked against frames the reference tool
+# wrote, and the encoder against the reference decoder.
+stability   = "experimental"
 
 # `core`.  A Zstandard decoder is a window, three FSE tables, a Huffman
 # table and a bit accumulator — arithmetic over bytes the caller already
@@ -42,16 +40,9 @@ novo        = ">= 0.21.1"
 [dependencies]
 # The forward bit reader.  RFC 8878 § 4.1.1's table description — the
 # accuracy log and the normalised counts that build every FSE table —
-# is read FORWARD, low bits first, which is exactly `BitsLsbFirst`.
+# is read forward, low bits first, which is `BitsLsbFirst`.
 # `zstdfse.read_table_description` therefore takes and returns
-# bitstream-nv's `BitReader` rather than declaring a second one.
-#
-# What it does NOT yet cover is written down instead of worked around:
-# the three sequence streams and the Huffman-coded literals are read
-# BACKWARD from the last byte of their section, and `BitOrder` has two
-# variants, neither of which is that.  Those reads stay below this
-# package's public surface until bitstream-nv grows the third order;
-# the README's "What bitstream-nv still owes this package" section is
-# the record, and no second bit reader is declared here in the
-# meantime.
+# bitstream-nv's `BitReader`.  The literals' Huffman streams and the
+# sequence streams are read backward from the closing one-bit of their
+# last byte, an order bitstream-nv does not have; `zstdrev` reads them.
 bitstream-nv = "^0.1.0"

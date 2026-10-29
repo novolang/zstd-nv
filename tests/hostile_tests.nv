@@ -1,0 +1,144 @@
+// hostile_tests.nv — the decoder against frames that are wrong on purpose.
+//
+// `tests/hostile.py` regenerates this file. Every row is a frame built
+// from the field definitions of RFC 8878, wrong in the one way its name
+// says, with the fault kind the decoder must answer. The rows are not an
+// encoder's output, so each is wrong exactly there and nowhere else.
+// A decoder is also fed damage it did not expect: every prefix of a good
+// frame and every single-byte change of one, and the only thing asked of
+// those is that it answers a result and never stops.
+
+use std.test
+use zstddec
+use zstdenc
+use zstderror
+
+struct Hostile
+    name: Str
+    hex: Str
+    kind: Str
+    mode: Str
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn corpus() -> [Hostile]
+    [
+    Hostile { name: "a reserved bit in the frame descriptor", hex: "28b52ffd0800010000", kind: "reserved-bit-set", mode: "" },
+    Hostile { name: "a magic number that is neither Zstandard nor skippable", hex: "616263640000000000000000", kind: "bad-magic", mode: "" },
+    Hostile { name: "a raw block larger than the 1 KiB window", hex: "28b52ffd0000813e00", kind: "block-too-large", mode: "" },
+    Hostile { name: "a block of the reserved type", hex: "28b52ffd0000070000", kind: "reserved-block-type", mode: "" },
+    Hostile { name: "a checksum that does not match", hex: "28b52ffd040019000061626300000000", kind: "checksum-mismatch", mode: "" },
+    Hostile { name: "a declared content size that the blocks do not make", hex: "28b52ffd2005190000616263", kind: "content-size-mismatch", mode: "" },
+    Hostile { name: "a declared content size in the two-byte field that the blocks do not make", hex: "28b52ffd40002c00190000616263", kind: "content-size-mismatch", mode: "" },
+    Hostile { name: "output past the bound the caller set", hex: "28b52ffd000053000061", kind: "bad-parameter", mode: "limit5" },
+    Hostile { name: "a byte after the only frame, with the strict decoder", hex: "28b52ffd000019000061626378", kind: "trailing-bytes", mode: "strict" },
+    Hostile { name: "a frame after the only frame, with the strict decoder", hex: "28b52ffd000019000061626328b52ffd0000190000616263", kind: "trailing-bytes", mode: "strict" },
+    Hostile { name: "a dictionary the frame names and the caller lacks", hex: "28b52ffd0100071d0000087800", kind: "dictionary-missing", mode: "" },
+    Hostile { name: "a dictionary identifier of two bytes the caller lacks", hex: "28b52ffd02002c011d0000087800", kind: "dictionary-missing", mode: "" },
+    Hostile { name: "a dictionary identifier of four bytes the caller lacks", hex: "28b52ffd0300701101001d0000087800", kind: "dictionary-missing", mode: "" },
+    Hostile { name: "a compressed block with no sequences and a stray byte", hex: "28b52ffd000025000008780000", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a sequence count and nothing after it", hex: "28b52ffd00001d0000087801", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a run-length table with no symbol byte", hex: "28b52ffd000025000008780104", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "an FSE-compressed table that is not there", hex: "28b52ffd000025000008780108", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "sequences with no bit stream", hex: "28b52ffd000025000008780100", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "sequences whose stream is one closing bit", hex: "28b52ffd00002d00000878010001", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a stream whose last byte is zero", hex: "28b52ffd00002d00000878010000", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a reserved bit in the sequence modes", hex: "28b52ffd00002d00000878010101", kind: "reserved-bit-set", mode: "" },
+    Hostile { name: "repeat tables with nothing to repeat", hex: "28b52ffd00002d0000087801fc01", kind: "no-previous-fse-table", mode: "" },
+    Hostile { name: "treeless literals with no tree", hex: "28b52ffd00007500004380020101010101010101010100", kind: "no-previous-huffman-table", mode: "" },
+    Hostile { name: "literals that run past the block", hex: "28b52ffd0000250000a0616263", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "run-length literals with no byte", hex: "28b52ffd00000d000029", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "compressed literals longer than the block", hex: "28b52ffd00002500004200e181", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "a literals header that claims 262143 literals", hex: "28b52ffd00002d0000feff3f0000", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "raw literals of more than 128 KiB", hex: "28b52ffd00001d0000fcffff", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "a Huffman description of zero bytes", hex: "28b52ffd000035000042c000000000", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "a weight over eleven", hex: "28b52ffd00003d000022000181f10000", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "weights that all say the symbol is absent", hex: "28b52ffd00003d000022000180000000", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "weights whose remainder is not a power of two", hex: "28b52ffd00003d000022000181310000", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "a four-bit weight list that runs past the block", hex: "28b52ffd0000250000224000ff", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "an FSE weight stream with a bad accuracy log", hex: "28b52ffd000045000022400102ffff0000", kind: "accuracy-log-too-large", mode: "" },
+    Hostile { name: "an FSE weight stream that stops short", hex: "28b52ffd00003d000022000101200000", kind: "truncated-frame", mode: "" },
+    Hostile { name: "a one-stream literals section with no closing bit", hex: "28b52ffd000035000022c000811100", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a four-stream section too short for its jump table", hex: "28b52ffd00003d000086000181110100", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "a four-stream section whose jump table overruns", hex: "28b52ffd0000650000864002811109000900090003", kind: "bad-literals-header", mode: "" },
+    Hostile { name: "a one-stream section whose bits are not all used", hex: "28b52ffd000035000012c00081110f", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a Huffman weight stream whose closing byte is zero", hex: "28b52ffd00004d000022800103f003000000", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a Huffman weight stream that never uses a bit", hex: "28b52ffd00005d000022000205f0030000010000", kind: "bad-huffman-table", mode: "" },
+    Hostile { name: "an offset table naming a code outside the alphabet", hex: "28b52ffd00004500000878011028000001", kind: "bad-bitstream", mode: "" },
+    Hostile { name: "a frame header cut after its descriptor", hex: "28b52ffd0300", kind: "truncated-frame", mode: "finish" },
+    Hostile { name: "a frame header that stops after the magic", hex: "28b52ffd", kind: "truncated-frame", mode: "finish" },
+    Hostile { name: "a block header that stops after one byte", hex: "28b52ffd000001", kind: "truncated-frame", mode: "finish" },
+    Hostile { name: "a raw block whose body stops short", hex: "28b52ffd0000510000616263", kind: "truncated-frame", mode: "finish" },
+    Hostile { name: "a checksum that stops after two bytes", hex: "28b52ffd04001900006162630000", kind: "truncated-frame", mode: "finish" }
+    ]
+
+
+fn decoder_for(mode: Str) -> ZstDecoder
+    var d = zstddec.decoder()
+    if mode == "strict"
+        d = zstddec.with_strict(d)
+    if mode == "limit5"
+        d = zstddec.with_limit(d, 5)
+    d
+
+// What the decoder answers for a row: the fault of the feed, or of the
+// finish when the feed found nothing wrong.
+fn verdict(h: Hostile) -> Str
+    let (next, _out) = zstddec.feed(decoder_for(h.mode), hex(h.hex))
+    match zstddec.error(next)
+        Some(f) => zstderror.kind_name(f.kind)
+        None    =>
+            match zstddec.finish(next)
+                Err(f) => zstderror.kind_name(f.kind)
+                Ok(_)  => "decoded"
+
+@test
+fn test_every_hostile_frame_is_refused_with_the_kind_its_row_names() [io]
+    for h in corpus()
+        test.case("${h.name}")
+        test.assert(verdict(h) == h.kind)
+
+@test
+fn test_every_hostile_frame_stays_failed_and_says_where() [io]
+    for h in corpus()
+        test.case("${h.name}")
+        let (next, _out) = zstddec.feed(decoder_for(h.mode), hex(h.hex))
+        if let Some(f) = zstddec.error(next)
+            test.assert(f.at.offset >= -1)
+            let (again, out) = zstddec.feed(next, hex("00000000"))
+            test.assert(bytes.len(out) == 0)
+            test.assert(zstddec.error(again) == Some(f))
+            test.assert(zstddec.is_done(again) == false)
+            test.assert(zstddec.finish(again) == Err(f))
+
+fn survives(z: Bytes) -> Bool
+    let (next, _out) = zstddec.feed(zstddec.decoder(), z)
+    match zstddec.finish(next)
+        Ok(_)  => true
+        Err(_) => true
+
+fn sample() -> Bytes
+    match zstdenc.compress(bytes.from_str("one fish, two fish, red fish, blue fish; one fish, two fish, red fish, blue fish"), zstdenc.balanced())
+        Ok(z)  => z
+        Err(_) => bytes.zeros(0)
+
+@test
+fn test_every_prefix_of_a_good_frame_is_incomplete_and_never_corrupt() [io]
+    let z = sample()
+    test.assert(bytes.len(z) > 20)
+    for n in 0..(bytes.len(z) - 1)
+        let (next, _out) = zstddec.feed(zstddec.decoder(), bytes.slice(z, 0, n))
+        test.assert(zstddec.error(next) == None)
+        match zstddec.finish(next)
+            Ok(_)  => test.assert(n == 0)
+            Err(f) => test.assert(zstderror.is_incomplete(f.kind))
+
+@test
+fn test_every_single_byte_change_of_a_good_frame_gets_an_answer() [io]
+    let z = sample()
+    for i in 0..bytes.len(z)
+        for delta in [1, 128, 255]
+            var changed = bytes.clone(z)
+            bytes.set_u8(changed, i, ((bytes.byte_at(z, i) ?? 0) + delta) & 255)
+            test.assert(survives(changed))

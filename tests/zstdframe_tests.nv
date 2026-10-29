@@ -2,9 +2,6 @@
 // magic numbers, the descriptor byte and the fields behind it, the
 // block header, skippable frames, and the dictionary container.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: zstd-nv.<module>.<fn>`.
-//
 // WHERE THE NUMBERS COME FROM.  Every value asserted below is read off
 // RFC 8878 itself rather than off a captured file, and the section is
 // named beside it:
@@ -20,10 +17,7 @@
 // The frames assembled here are assembled FROM those field
 // definitions — they are not bytes the reference tool emitted, and the
 // suite says so rather than implying a provenance it does not have.
-// The reference implementation's decode corpus is the oracle the row
-// on the grid names, and it arrives as a generated run beside this file
-// when the bodies land: each of its frames decoded, and its decoded
-// size and checksum compared.
+// `vectors_tests.nv` decodes frames the reference tool wrote.
 
 use std.test
 use std.bytes
