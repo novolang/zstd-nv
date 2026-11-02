@@ -229,11 +229,126 @@ pub struct ZstFseTable
 pub fn predefined(s: ZstSeqStream) -> ZstFseTable
     match s
         ZstLiteralLengthStream =>
-            built(s, 6, [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1])
+            built(s, 6, [4,
+                3,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                1,
+                1,
+                1,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                3,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                -1,
+                -1,
+                -1,
+                -1])
         ZstOffsetStream        =>
-            built(s, 5, [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1])
+            built(s, 5, [1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                2,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1])
         ZstMatchLengthStream   =>
-            built(s, 6, [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1])
+            built(s, 6, [1,
+                4,
+                3,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1])
 
 // A one-state table naming one symbol, for `ZstRleMode`.
 //
@@ -471,15 +586,15 @@ pub fn start_tables() -> ZstSeqTables
 pub fn table_for(m: ZstFseMode, s: ZstSeqStream,
                  prev: ZstSeqTables) -> Result<?ZstFseTable, ZstFault>
     match m
-        ZstPredefinedMode    => Ok(Some(predefined(s)))
-        ZstRepeatMode        =>
+        ZstPredefinedMode => Ok(Some(predefined(s)))
+        ZstRepeatMode     =>
             if not prev.established
                 return Err(zstderror.fault(ZstNoPreviousFseTable, zstderror.here(0, -1, -1)))
             match s
                 ZstLiteralLengthStream => Ok(Some(prev.literal_lengths))
                 ZstOffsetStream        => Ok(Some(prev.offsets))
                 ZstMatchLengthStream   => Ok(Some(prev.match_lengths))
-        _                    => Ok(None)
+        _                 => Ok(None)
 
 // The three tables with one stream's table replaced.
 //
@@ -629,11 +744,13 @@ pub fn read_bounded(r: BitReader, s: ZstSeqStream, max_log: Int,
             after_zero = false
             if list.len(counts) > max_sym
                 return Err(bad_sum(size - remaining + 1, size))
-        let room = (2 * threshold - 1) - remaining
+        let room = 2 * threshold - 1 - remaining
         var low = 0
         match bitstream.peek(rd, width - 1)
-            Ok(v)  => low = v
-            Err(_) => return Err(truncated())
+            Ok(v)  =>
+                low = v
+            Err(_) =>
+                return Err(truncated())
         var value = 0
         if low < room
             let got = bits_of(rd, width - 1)!

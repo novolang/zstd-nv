@@ -683,7 +683,7 @@ fn step_frame(var c: Run) -> Bool
         return false
     let magic = bytes.u32_le_at(c.src, c.pos) ?? 0
     match zstdframe.frame_kind(magic)
-        None =>
+        None                    =>
             fail(var c, ZstBadMagic)
         Some(ZstSkippableFrame) =>
             if n < 8
@@ -696,7 +696,7 @@ fn step_frame(var c: Run) -> Bool
             c.pos = c.pos + total
             c.frames = c.frames + 1
             true
-        Some(ZstStandardFrame) =>
+        Some(ZstStandardFrame)  =>
             start_frame(var c)
 
 fn start_frame(var c: Run) -> Bool
@@ -773,20 +773,26 @@ fn step_block(var c: Run) -> Bool
             match b.kind
                 ZstRawBlock        =>
                     match zstdseq.emit_literals(var c.window, body, 0, need)
-                        Ok(e)  => out = bytes.clone(e.out)
+                        Ok(e)  =>
+                            out = bytes.clone(e.out)
                         // cov: skip — the body is exactly `need` bytes, so the copy cannot run short
-                        Err(f) => return fail_with(var c, f)
+                        Err(f) =>
+                            return fail_with(var c, f)
                 ZstRleBlock        =>
                     var fill = bytes.zeros(b.size)
                     bytes.fill(fill, 0, b.size, bytes.byte_at(body, 0) ?? 0)
                     match zstdseq.emit_literals(var c.window, fill, 0, b.size)
-                        Ok(e)  => out = bytes.clone(e.out)
+                        Ok(e)  =>
+                            out = bytes.clone(e.out)
                         // cov: skip — `fill` is exactly `b.size` bytes, so the copy cannot run short
-                        Err(f) => return fail_with(var c, f)
+                        Err(f) =>
+                            return fail_with(var c, f)
                 ZstCompressedBlock =>
                     match decode_block(var c, body, allowed)
-                        Ok(o)  => out = bytes.clone(o)
-                        Err(f) => return fail_with(var c, f)
+                        Ok(o)  =>
+                            out = bytes.clone(o)
+                        Err(f) =>
+                            return fail_with(var c, f)
                 // cov: skip — `parse_block_header` refuses the reserved type before this match
                 ZstReservedBlock   =>
                     return fail(var c, ZstReservedBlockType)

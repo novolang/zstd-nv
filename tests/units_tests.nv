@@ -129,8 +129,10 @@ fn bits_of(fields: [(Int, Int)]) -> Bytes
     for pair in fields
         let (value, width) = pair
         match bitstream.write(w, value, width)
-            Ok(next) => w = next
-            Err(_)   => w = w
+            Ok(next) =>
+                w = next
+            Err(_)   =>
+                ()
     bitstream.writer_bytes(bitstream.write_align(w))
 
 @test
@@ -166,7 +168,39 @@ fn test_a_table_description_is_refused_in_each_way_it_can_be_wrong() [io]
     test.assert(zstdfse.build(ZstOffsetStream, 9, [32]) == Err(fault_at(ZstAccuracyLogTooLarge(9, 8))))
     test.assert(zstdfse.build(ZstOffsetStream, -1, [1]) == Err(fault_at(ZstBadParameter(-1))))
     test.assert(zstdfse.build(ZstOffsetStream, 5, [33, -2]) == Err(fault_at(ZstBadNormalizedCounts(33, 32))))
-    test.assert(zstdfse.build(ZstOffsetStream, 5, [16, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == Err(fault_at(ZstBadNormalizedCounts(32, 32))))
+    test.assert(zstdfse.build(ZstOffsetStream, 5, [16,
+        16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0]) == Err(fault_at(ZstBadNormalizedCounts(32, 32))))
 
 fn single_state_weights(n: Int) -> ZstHufWeights
     zstdlit.weights_of(list.zeros(n))
@@ -282,23 +316,27 @@ fn test_a_huffman_description_and_table_are_refused_in_each_way() [io]
 fn test_a_literals_section_is_decoded_in_each_mode() [io]
     test.case("run-length literals repeat their byte")
     match zstdlit.decode(ZstLiteralsHeader { kind: ZstRleLiterals, regenerated_size: 5, compressed_size: 1,
-                                             stream_count: 1, header_bytes: 1 }, hex("ff"), 0, None)
+                                             stream_count: 1, header_bytes: 1 },
+                                             hex("ff"), 0, None)
         Err(f) => test.fail(f.message())
         Ok(l)  => test.assert(l.data == hex("ffffffffff"))
 
     test.case("run-length literals with the byte missing")
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstRleLiterals, regenerated_size: 5, compressed_size: 1,
-                                                    stream_count: 1, header_bytes: 1 }, bytes.zeros(0), 0, None)
+                                                    stream_count: 1, header_bytes: 1 },
+                                                    bytes.zeros(0), 0, None)
                 == Err(fault_at(ZstBadLiteralsHeader)))
 
     test.case("raw literals past the bytes there")
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstRawLiterals, regenerated_size: 5, compressed_size: 5,
-                                                    stream_count: 1, header_bytes: 1 }, hex("0102"), 0, None)
+                                                    stream_count: 1, header_bytes: 1 },
+                                                    hex("0102"), 0, None)
                 == Err(fault_at(ZstBadLiteralsHeader)))
 
     test.case("a payload that claims more than the bytes there")
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstCompressedLiterals, regenerated_size: 5, compressed_size: 50,
-                                                    stream_count: 1, header_bytes: 3 }, hex("0102"), 0, None)
+                                                    stream_count: 1, header_bytes: 3 },
+                                                    hex("0102"), 0, None)
                 == Err(fault_at(ZstBadLiteralsHeader)))
 
     test.case("a Huffman stream decodes with a tree given in the section: 'abab' in one stream")
@@ -324,26 +362,31 @@ fn test_a_literals_section_is_decoded_in_each_mode() [io]
             let treeless = ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 10,
                                                stream_count: 4, header_bytes: 3 }
             match zstdlit.decode(treeless, bytes.concat([jump, hex("02030203")]), 0, l.table)
-                Err(f) => test.fail(f.message())
+                Err(f)    => test.fail(f.message())
                 Ok(again) => test.assert(again.data == hex("00010001"))
 
     test.case("a four-stream section too small for its jump table, and with an impossible split")
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 4,
-                                                    stream_count: 4, header_bytes: 3 }, hex("01020304"), 0, l_table())
+                                                    stream_count: 4, header_bytes: 3 },
+                                                    hex("01020304"), 0, l_table())
                 == Err(fault_at(ZstBadLiteralsHeader)))
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 4, compressed_size: 10,
-                                                    stream_count: 4, header_bytes: 3 }, hex("090009000900" + "01020304"), 0, l_table())
+                                                    stream_count: 4, header_bytes: 3 },
+                                                    hex("090009000900" + "01020304"), 0, l_table())
                 == Err(fault_at(ZstBadLiteralsHeader)))
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 10,
-                                                    stream_count: 4, header_bytes: 3 }, hex("010001000100" + "01020304"), 0, l_table())
+                                                    stream_count: 4, header_bytes: 3 },
+                                                    hex("010001000100" + "01020304"), 0, l_table())
                 == Err(fault_at(ZstBadLiteralsHeader)))
 
     test.case("a stream with no closing bit, and one whose bits are left over")
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 1,
-                                                    stream_count: 1, header_bytes: 3 }, hex("00"), 0, l_table())
+                                                    stream_count: 1, header_bytes: 3 },
+                                                    hex("00"), 0, l_table())
                 == Err(fault_at(ZstBadBitstream("literals"))))
     test.assert(zstdlit.decode(ZstLiteralsHeader { kind: ZstTreelessLiterals, regenerated_size: 1, compressed_size: 1,
-                                                    stream_count: 1, header_bytes: 3 }, hex("07"), 0, l_table())
+                                                    stream_count: 1, header_bytes: 3 },
+                                                    hex("07"), 0, l_table())
                 == Err(fault_at(ZstBadBitstream("literals"))))
 
 fn l_table() -> ?ZstHufTable
@@ -431,7 +474,7 @@ fn test_the_window_is_a_ring_that_fills_and_wraps() [io]
     var v = zstdseq.window(1024)
     match zstdseq.emit_literals(var v, text, 0, 1020)
         Err(f) => test.fail(f.message())
-        Ok(e1)  =>
+        Ok(e1) =>
             var v2 = e1.window
             match zstdseq.execute(var v2, zstdseq.sequence(2, 12, 1), bytes.from_str("xy"), 0)
                 Err(f) => test.fail(f.message())

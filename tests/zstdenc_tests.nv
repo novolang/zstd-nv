@@ -18,7 +18,6 @@ use std.test
 use zstdenc
 use zstddec
 use zstddict
-use zstdframe
 use zstdseq
 use zstderror
 
@@ -160,7 +159,22 @@ fn pinned(name: Str) -> Str
     ""
 
 fn names() -> [Str]
-    ["empty", "one-byte", "run", "noise", "text-100", "json", "long-run", "text-3000", "text-1", "text-19", "text-22", "text-6000-blocks-of-1k", "text-checksum", "text-100-checksum-and-size", "json-trained-dictionary", "text-context-dictionary"]
+    ["empty",
+        "one-byte",
+        "run",
+        "noise",
+        "text-100",
+        "json",
+        "long-run",
+        "text-3000",
+        "text-1",
+        "text-19",
+        "text-22",
+        "text-6000-blocks-of-1k",
+        "text-checksum",
+        "text-100-checksum-and-size",
+        "json-trained-dictionary",
+        "text-context-dictionary"]
 
 fn decoded(z: Bytes, dict: ?ZstDict) -> Bytes
     var d = zstddec.decoder()
@@ -174,8 +188,10 @@ fn decoded(z: Bytes, dict: ?ZstDict) -> Bytes
 fn dictionary_of(name: Str) -> ?ZstDict
     if name == "json-trained-dictionary"
         match zstddict.parse(trained_dictionary())
-            Ok(d)  => return Some(d)
-            Err(_) => return None
+            Ok(d)  =>
+                return Some(d)
+            Err(_) =>
+                return None
     if name == "text-context-dictionary"
         return Some(zstddict.raw_content(context_dictionary()))
     None
@@ -242,7 +258,7 @@ fn test_chunking_does_not_change_the_frame() [io]
         test.assert(zstdenc.taken(e) == bytes.len(data))
         test.assert(zstdenc.pending(e) <= 131072)
         match zstdenc.close(e)
-            Err(f) => test.fail(f.message())
+            Err(f)   => test.fail(f.message())
             Ok(tail) =>
                 list.push(parts, bytes.clone(tail))
                 match whole
@@ -335,7 +351,7 @@ fn test_a_wrong_declared_size_is_refused_at_close() [io]
 fn test_a_closed_encoder_takes_nothing_more() [io]
     let (next, _head) = zstdenc.push(zstdenc.encoder(level_of(3)), bytes.from_str("abc"))
     match zstdenc.close(next)
-        Err(f) => test.fail(f.message())
+        Err(f)   => test.fail(f.message())
         Ok(tail) => test.assert(bytes.len(tail) > 0)
     test.case("push and close on a closed encoder answer nothing")
     match zstdenc.compress(bytes.from_str("abc"), level_of(3))

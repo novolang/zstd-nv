@@ -512,7 +512,8 @@ fn settle(var r: EncRun, var out: [Bytes]) -> (ZstEncoder, Bytes)
                   checksum: e.checksum, declared_size: e.declared_size,
                   dictionary: e.dictionary, taken: r.taken,
                   written: r.written + bytes.len(produced), history: r.history,
-                  hash: r.hash }, produced)
+                  hash: r.hash },
+                  produced)
 
 // How far back a match may reach: bounded by the window the frame
 // declares and by the memory the hash chain is allowed.
@@ -651,13 +652,11 @@ fn find_matches(var r: EncRun, data: Bytes) -> Found
             list.push(items, ZstSequence { literals_length: pos - anchor,
                                            match_length: best_len, offset: best_off })
             list.push(literals, bytes.slice(work, anchor, pos))
-            var inner = pos + 1
-            while inner < pos + best_len
+            for inner in pos + 1..pos + best_len
                 if inner + 4 <= n
                     let hi = hash_at(work, inner, cfg.table_log)
                     chain[inner] = heads[hi]
                     heads[hi] = inner + 1
-                inner = inner + 1
             pos = pos + best_len
             anchor = pos
         else
@@ -758,7 +757,7 @@ fn states_for(t: ZstFseTable, codes: [Int]) -> [Int]
     var lookup: [Int] = list.zeros((zstdfse.max_symbol(t.stream) + 1) * size)
     for u in 0..size
         let width = 1 << t.bits[u]
-        for x in t.baselines[u]..(t.baselines[u] + width)
+        for x in t.baselines[u]..t.baselines[u] + width
             lookup[t.symbols[u] * size + x] = u
     var states: [Int] = list.zeros(n)
     states[n - 1] = lookup[codes[n - 1] * size]

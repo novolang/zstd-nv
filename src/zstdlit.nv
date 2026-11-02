@@ -450,7 +450,7 @@ pub fn build_tree(w: ZstHufWeights) -> Result<ZstHufTable, ZstFault>
     var symbols: [Int] = list.zeros(1 << depth)
     var lengths: [Int] = list.zeros(1 << depth)
     var at = 0
-    for weight in 1..(depth + 1)
+    for weight in 1..depth + 1
         for symbol in 0..n
             if w.weights[symbol] == weight
                 let run = 1 << (weight - 1)
@@ -515,7 +515,7 @@ pub fn decode(h: ZstLiteralsHeader, src: Bytes, at: Int,
             var data = bytes.zeros(size)
             bytes.fill(data, 0, size, bytes.byte_at(src, at) ?? 0)
             Ok(ZstLiterals { data: data, table: carried })
-        _ =>
+        _              =>
             let end = at + h.compressed_size
             if end > n
                 return Err(bad_header())
@@ -527,7 +527,8 @@ pub fn decode(h: ZstLiteralsHeader, src: Bytes, at: Int,
                 start = at + tree.description_bytes
             else
                 match carried
-                    Some(t) => table = t
+                    Some(t) =>
+                        table = t
                     None    =>
                         return Err(zstderror.fault(ZstNoPreviousHuffmanTable,
                                                    zstderror.here(0, -1, -1)))
@@ -570,8 +571,8 @@ fn empty_table() -> ZstHufTable
 
 // Decode `count` symbols of one backward Huffman stream into `out` at
 // `base`. The stream must be used up exactly.
-fn decode_stream(t: ZstHufTable, src: Bytes, lo: Int, hi: Int, count: Int,
-                 var out: Bytes, base: Int) -> Result<Bool, ZstFault>
+fn decode_stream(t: ZstHufTable, src: Bytes, lo: Int, hi: Int, count: Int, var out: Bytes,
+                 base: Int) -> Result<Bool, ZstFault>
     var p = zstdrev.start(src, lo, hi)
     if p < 0
         return Err(bad_stream())

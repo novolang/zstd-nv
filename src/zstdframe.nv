@@ -302,7 +302,7 @@ pub fn window_size_of(descriptor: Int) -> Int
     let exponent = (descriptor >> 3) & 31
     let mantissa = descriptor & 7
     let base = 1 << (10 + exponent)
-    base + (base / 8) * mantissa
+    base + base / 8 * mantissa
 
 // The smallest window the format permits: 1 KiB.
 //
