@@ -1,6 +1,6 @@
 [package]
 name        = "zstd-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "RFC 8878 Zstandard with nothing performed: a feed-and-drain frame decoder over a window the caller sizes, the literals section in all four of its modes, FSE tables built from their normalised counts, the three sequence streams executed against that window, skippable frames, dictionaries as a value the caller supplies, and the content checksum over XXH64.  The encoder is single-threaded, writes raw literals and the predefined sequence tables, and the README says so."
 license     = "Apache-2.0"
 
@@ -29,7 +29,7 @@ category    = "compression"
 tags        = ["zstd", "zstandard", "compression", "rfc8878", "fse", "huffman", "xxhash", "sans-io"]
 repository  = "https://github.com/novolang/zstd-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.21.1"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
