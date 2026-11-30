@@ -4,6 +4,19 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.2 — 2026-11-30
+
+- A match in a compressed block may reach into a raw block or a
+  run-length block before it.  The decoder wrote the bytes of such a
+  block into its window without advancing the window's write position
+  or its count of produced bytes, so the next compressed block either
+  failed with `offset-too-large` or copied from the wrong place.
+  `zstd` 1.5.7 writes this shape for incompressible data followed by data
+  that repeats it; an archive of random bytes and text, compressed at
+  level 3, was refused part-way through.  The suite holds a 22-byte
+  and a 37-byte frame of the shape, cut down from the reference tool's
+  output.
+
 ## 0.1.1 — 2026-11-03
 
 This release requires novo 0.23.0 or later.

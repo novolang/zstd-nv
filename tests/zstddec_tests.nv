@@ -332,3 +332,50 @@ fn test_a_skippable_frame_can_be_written_as_well_as_read() [io]
     match zstdenc.skippable_frame(16, bytes.zeros(0))
         Ok(_)  => test.assert(false)
         Err(f) => test.assert(f.kind == ZstBadParameter(16))
+
+// The two frames below are 22 and 37 bytes: a raw block, or a run-length
+// block, of 16 bytes, then a compressed block of one sequence with no
+// literals that copies 320 bytes from 16 back.  `zstd` 1.5.7 writes this
+// shape whenever it stores a block raw and the next block matches into it;
+// the frames were cut down by hand from its output and checked with
+// `zstd -d`, which reads both and answers the bytes asserted here.
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn repeated(unit: Bytes, times: Int) -> Bytes
+    var parts: [Bytes] = []
+    for _ in 0..times
+        list.push(parts, bytes.clone(unit))
+    bytes.concat(parts)
+
+@test
+fn test_a_match_reaches_into_the_raw_or_run_length_block_before_it() [io]
+    test.case("a raw block of 16 bytes, then a match 16 back")
+    let raw = hex("28b52ffd40005000800000a867912e88136383ff7fa436b31ec3653d00000001003da34e20")
+    let unit = hex("a867912e88136383ff7fa436b31ec365")
+    match zstddec.decompress(raw)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.assert(bytes.len(out) == 336)
+            test.assert(out == repeated(unit, 21))
+
+    test.case("a run-length block of 16 bytes, then a match 16 back")
+    let rle = hex("28b52ffd40005000820000783d00000001003da34e20")
+    match zstddec.decompress(rle)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.assert(bytes.len(out) == 336)
+            test.assert(out == repeated(hex("78787878787878787878787878787878"), 21))
+
+    test.case("and the raw frame fed one byte at a time")
+    var d = zstddec.decoder()
+    var total = 0
+    for i in 0..bytes.len(raw)
+        let (next, got) = zstddec.feed(d, bytes.slice(raw, i, i + 1))
+        d = next
+        total = total + bytes.len(got)
+    test.assert(zstddec.error(d) == None)
+    test.assert(total == 336)
+    match zstddec.finish(d)
+        Err(_) => test.assert(false)
+        Ok(_)  => test.assert(zstddec.is_done(d))

@@ -774,6 +774,7 @@ fn step_block(var c: Run) -> Bool
                 ZstRawBlock        =>
                     match zstdseq.emit_literals(var c.window, body, 0, need)
                         Ok(e)  =>
+                            c.window = e.window
                             out = bytes.clone(e.out)
                         // cov: skip — the body is exactly `need` bytes, so the copy cannot run short
                         Err(f) =>
@@ -783,6 +784,7 @@ fn step_block(var c: Run) -> Bool
                     bytes.fill(fill, 0, b.size, bytes.byte_at(body, 0) ?? 0)
                     match zstdseq.emit_literals(var c.window, fill, 0, b.size)
                         Ok(e)  =>
+                            c.window = e.window
                             out = bytes.clone(e.out)
                         // cov: skip — `fill` is exactly `b.size` bytes, so the copy cannot run short
                         Err(f) =>
